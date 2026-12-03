@@ -44,6 +44,7 @@
       <div class="toc-in">
         <p>Sections</p>
         <ol>
+          <li><a href="#who-is-bound">Who these terms bind</a></li>
           <li><a href="#what-a-receipt-grants">What a consent record grants</a></li>
           <li><a href="#people">People in the video and age</a></li>
           <li><a href="#bots">Bots, AI-usage preferences and labels</a></li>
@@ -51,15 +52,22 @@
           <li><a href="#for-contributors">For contributors: records are public</a></li>
           <li><a href="#models-trained">Models trained before a withdrawal</a></li>
           <li><a href="#attribution">Attribution and authorship</a></li>
+          <li><a href="#breach">If you break these terms</a></li>
         </ol>
       </div>
     </nav>
     <article class="doc">
-  <p class="small muted">Version 1.0, effective 21 November 2026. Issued by Evangelos Kazakos, maintainer of consentvid.</p>
+  <p class="small muted">Version 0.2, provisional, effective 3 December 2026. Issued by Evangelos Kazakos, maintainer of consentvid. These terms have not been reviewed by a lawyer and may change before the first dataset release. Every change gets a new version number and date, and earlier versions stay in the repository’s history. A change never widens what an existing consent record grants.</p>
   <p>consentvid datasets have no blanket licence. Each clip may be used only within the terms of
   its own <strong>consent record</strong>: a record in the contributor’s own ATproto repository, signed
   with that repository’s key (in manifests, the field <code>cv:consentReceipt</code>). Anyone may build a
   dataset from public consent records; each clip may be used only within its own record’s terms.</p>
+
+  <h2 id="who-is-bound">Who these terms bind</h2>
+  <p>These terms apply to anyone who builds a dataset from consentvid consent records, or who uses a
+  clip obtained through one. By doing either, you accept them. Nothing is signed and no account is
+  needed: every manifest points to these terms in its <code>license</code> field. If you do not accept
+  them, you have no permission to use the clips.</p>
 
   <h2 id="what-a-receipt-grants">What a consent record grants</h2>
   <ul>
@@ -134,6 +142,13 @@
   server or, on Bluesky, with Report account; if the account is taken down (by the host or at the relay),
   <code>resync</code> reports its clips as unavailable and drops them. You can also email <a href="mailto:evangelos.kazakos@cvut.cz">evangelos.kazakos@cvut.cz</a>; until a
   labeler service exists, such a report cannot remove a record from the contributor’s account.</p>
+
+  <h2 id="breach">If you break these terms</h2>
+  <p>A use outside a clip’s consent record is a use without consent. These terms give no permission
+  for it, and the contributor keeps every right the law gives them, including under copyright and
+  data-protection law. consentvid is software and a record format. It is not a party to your use, and
+  it cannot enforce these terms or act for contributors. To put a breach right, stop the use, delete
+  the clip from your copies and run <code>resync</code>.</p>
     </article>
   </div>
 </main>
