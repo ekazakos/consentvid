@@ -152,19 +152,49 @@ figcaption { font-size: var(--t-caption); line-height: 1.5; max-width: 68ch; mar
 .band a { color: var(--bone-f); }
 .hero {
   display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); column-gap: 24px;
-  padding-top: clamp(24px, 3vw, 36px); padding-bottom: 32px; align-items: end;
+  padding-top: clamp(24px, 3vw, 40px); padding-bottom: 32px; align-items: end;
 }
+/* the claim, in the display face at the full width of the page */
+.slogan {
+  grid-column: 1 / -1; margin: 0 0 0 -.02em; font: 900 clamp(40px, 6.15vw, 95px)/.86 var(--serif); text-transform: uppercase;
+  white-space: nowrap; color: var(--bone-f); text-shadow: .05em .05em 0 var(--ink-f);
+}
+/* the question, the name and the description share one column, as wide as the name */
+.pitch { grid-column: 1 / span 8; display: grid; width: fit-content; max-width: 100%; margin-top: 30px; }
+.pitch > p { width: 0; min-width: 100%; }
+.hook { margin: 0; font: italic 400 clamp(23px, 2.2vw, 32px)/1.28 var(--sans); text-wrap: balance; }
+.try { white-space: nowrap; }
+/* a pixel arrow that points from "Try" down at the name, bobbing in whole-pixel steps */
+.try-arrow { display: inline-block; width: 1em; height: 1.1em; margin-left: .4em; vertical-align: -.2em; animation: bob .9s steps(3, end) infinite alternate; }
+@keyframes bob { from { transform: translateY(-3px); } to { transform: translateY(4px); } }
+@media (prefers-reduced-motion: reduce) { .try-arrow { animation: none; } }
+@media (max-width: 640px) { .hook { font-size: 23px; } }
 .wordmark {
-  grid-column: 1 / span 7; grid-row: 1; font-size: calc(var(--t-display) * .96); line-height: .82; font-weight: 900; font-stretch: var(--w-display);
-  letter-spacing: -.015em; word-spacing: .05em; margin-left: -.03em; white-space: nowrap;
+  font-size: calc(var(--t-display) * .96); line-height: .82; font-weight: 900; font-stretch: var(--w-display);
+  letter-spacing: -.015em; word-spacing: .05em; margin: 12px 0 0 -.03em; white-space: nowrap;
 }
-.hero-lede { grid-column: 1 / span 8; grid-row: 2; margin: 12px 0 0; font: 500 var(--t-lede)/1.32 var(--sans); max-width: 62ch; }
-.hero-body { grid-column: 9 / -1; grid-row: 1 / span 3; align-self: end; max-width: 40ch; }
+.hero-lede { margin: 20px 0 0; font: 400 var(--t-body)/1.5 var(--sans); }
+.hero-note { margin: 12px 0 0; font-size: var(--t-caption); line-height: 1.4; color: var(--on-band-2); }
+/* the right column: the short version at the top, level with the question; the button at the foot */
+.side { grid-column: 9 / -1; align-self: stretch; margin-top: 30px; display: flex; flex-direction: column; justify-content: space-between; gap: 28px; }
+.hero-body { max-width: 40ch; }
 .hero-risk { margin: 16px 0 0; font-size: var(--t-caption); line-height: 1.4; color: var(--on-band-2); }
-.hero-note { grid-column: 1 / span 8; grid-row: 3; margin: 12px 0 0; font-size: var(--t-caption); line-height: 1.4; color: var(--on-band-2); }
+.tldr-h { margin: 6px 0 0; font: 900 34px/1 var(--serif); color: #FFC233; text-shadow: 2px 2px 0 var(--ink-f); }
+.facts {
+  list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 10px;
+  font: 400 var(--t-caption)/1.3 var(--mono); text-transform: uppercase; letter-spacing: var(--track-caps);
+}
+.facts li { display: flex; align-items: baseline; gap: 10px; margin: 0; }
+.facts li::before { content: ""; width: 10px; height: 10px; background: #FFC233; box-shadow: 2px 2px 0 var(--ink-f); flex: none; }
+.facts li:nth-child(even)::before { background: #7FE0D0; }
 @media (max-width: 900px) {
-  .wordmark, .hero-lede, .hero-note, .hero-body { grid-column: 1 / -1; grid-row: auto; align-self: auto; }
-  .hero-body { margin-top: 20px; }
+  .slogan, .pitch, .side { grid-column: 1 / -1; grid-row: auto; align-self: auto; }
+  .pitch { width: auto; margin-top: 22px; }
+  .pitch > p { width: auto; min-width: 0; }
+  .slogan { white-space: normal; font-size: clamp(44px, 12.6vw, 110px); line-height: .98; }
+  .slogan span { display: block; }
+  .side { margin-top: 24px; flex-direction: column-reverse; }
+  .tldr { border-top: 1.5px solid var(--ink-f); padding-top: 14px; }
 }
 
 /* ---------- first figure: two records in an account, and what resync makes of them ----------
