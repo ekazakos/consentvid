@@ -99,14 +99,9 @@ code, pre, .mono { font-family: var(--mono); font-variation-settings: "CASL" 0; 
 .bar { position: sticky; top: 0; z-index: 50; background: var(--clay); color: var(--bone-f); border-bottom: 1.5px solid var(--ink-f); }
 .bar-in { display: flex; align-items: center; gap: 24px; min-height: 60px; flex-wrap: wrap; }
 .mark { display: inline-flex; align-items: center; white-space: nowrap; font: 900 28px/1 var(--serif); font-stretch: var(--w-display); text-decoration: none; }
-/* the mark: two chain links, one through the other, tie "consent" to "vid". One grips the stem of the t
-   under its crossbar, the other the left leg of the v. The words carry the colours of the two records
-   (celadon for consent, ochre for video). Sizes are in the display face's own pixels (1 px = 0.0322em). */
-.tie { display: inline-block; white-space: nowrap; margin: 0 0 0 .0966em; }
-.chain { display: inline-block; position: relative; z-index: 1; vertical-align: baseline; width: 1.0948em; height: .5474em; margin: 0 -.9982em .0644em -.0966em; }
-.tie-v { margin-left: .2254em; }
-.w-c, .tie-t { color: #7FE0D0; }
-.w-v, .tie-v { color: #FFC233; }
+/* the mark at this size is the two links alone (logo-small.svg), always on the clay band; the full cube
+   wordmark (logo.svg) is kept for display size, where its lettering can be read */
+.mark img, .wm img { display: block; height: 40px; width: auto; }
 /* the mark keeps its colours everywhere: on the light page it sits on a plate of the band colour */
 .foot-l .wm { background: var(--clay); padding: .32em .5em .3em; border-radius: 3px; }
 .wm { display: inline-block; }
