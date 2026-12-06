@@ -222,8 +222,8 @@ each signed by your key and enforced by every reader:
   person agreed to this use. `noIdentifiablePeople` (for example hands-only
   footage) can't be combined with the `face` or `voice` modalities. This covers
   bystanders, which the authorship attestation does not.
-- `--attest-adult`: you are 18 or older (or the age of majority where you
-  live) and able to consent.
+- `--attest-adult`: you are at least 18 and at least the age of majority
+  where you live, and able to consent.
 
 These are self-declared. They deter misuse, make it detectable and put
 liability on the contributor; they are not verified.

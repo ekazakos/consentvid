@@ -154,9 +154,9 @@ def _require_terms(terms: dict) -> None:
         if not _interactive():
             raise click.UsageError(
                 "consent requires --attest-adult: you affirm (signed by your key) that you are "
-                "18 or older (or the age of majority where you live) and able to consent."
+                "at least 18 and at least the age of majority where you live, and able to consent."
             )
-        if not click.confirm("I am 18 or older (or the age of majority where I live) and able to consent"):
+        if not click.confirm("I am at least 18 and at least the age of majority where I live, and able to consent"):
             raise click.UsageError("only adults able to consent may contribute")
         terms["adult"] = True
     if terms["people"] == "noIdentifiablePeople" and {"face", "voice"} & set(terms["modalities"]):
@@ -297,7 +297,7 @@ def _consent_options(f):
                 "--attest-adult",
                 "adult",
                 is_flag=True,
-                help="REQUIRED. You affirm, signed by your key, that you are an adult able to consent.",
+                help="REQUIRED. You affirm, signed by your key, that you are at least 18 and at least the age of majority where you live, and able to consent.",
             ),
             click.option(
                 "--expires-at",

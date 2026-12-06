@@ -58,7 +58,7 @@
       </div>
     </nav>
     <article class="doc">
-  <p class="small muted">Version 0.4, provisional, effective 6 December 2026. Issued by Evangelos Kazakos, maintainer of consentvid. These terms have not been reviewed by a lawyer and may change before the first dataset release. Every change gets a new version number and date, and earlier versions stay in the repository’s history. A change never widens what an existing consent record grants.</p>
+  <p class="small muted">Version 0.5, provisional, effective 6 December 2026. Issued by Evangelos Kazakos, maintainer of consentvid. These terms have not been reviewed by a lawyer and may change before the first dataset release. Every change gets a new version number and date, and earlier versions stay in the repository’s history. A change never widens what an existing consent record grants.</p>
   <p>consentvid datasets have no blanket licence. Each clip may be used only within the terms of
   its own <strong>consent record</strong>: a record in the contributor’s own ATproto repository, signed
   with that repository’s key (in manifests, the field <code>cv:consentReceipt</code>). Anyone may build a
@@ -89,8 +89,8 @@
   <p>Every consent record states who identifiably appears (<code>peoplePresent</code>: only the
   contributor, everyone shown having agreed, or no identifiable people) and that the contributor is
   an adult able to consent (<code>adultAttested</code>). These are self-declared under the
-  contributor’s key. A consent record without them is invalid. Contributors must be 18 or older, and a
-  clip must not show an identifiable child, even with a parent’s permission. If you find a clip that
+  contributor’s key. A consent record without them is invalid. Contributors must be at least 18 and at least the age of majority where they
+  live, and a clip must not show an identifiable child, even with a parent’s permission. If you find a clip that
   contradicts its declaration, for example identifiable bystanders in a clip marked <code>only-me</code>,
   or a child, stop using it and report it (see <a href="#disputes">Disputed clips</a>).</p>
   <p class="small muted">The command line, manifests and version-1 records spell these values in camelCase

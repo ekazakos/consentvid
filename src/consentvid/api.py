@@ -192,8 +192,8 @@ class Terms:
             )
         if self.adult is not True:
             raise UsageError(
-                "adult=True is required: you affirm (signed by your key) that you are 18 or older (or the "
-                "age of majority where you live) and able to consent."
+                "adult=True is required: you affirm (signed by your key) that you are at least 18 and at "
+                "least the age of majority where you live, and able to consent."
             )
         set_ = object.__setattr__
         set_(self, "purposes", _values("purposes", self.purposes, OFFERED_PURPOSES))
