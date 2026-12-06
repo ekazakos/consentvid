@@ -31,6 +31,11 @@ the audio streams:
   frames carry EXIF, ProRes, ...) is refused: transcode first. AAC with a
   program config element (channelConfiguration 0, whose comment_field holds
   up to 255 free bytes) is refused too;
+* every H.264 SPS/PPS, in the configuration and in-band, is rewritten by
+  ffmpeg's own parser, which cuts it at its stop bit; the result is checked
+  (R3C-01). An AAC AudioSpecificConfig with data after its last field, or of
+  a kind that can't be parsed to its end (other than AAC Main/LC/SSR/LTP
+  with or without SBR/PS), is refused;
 * ICC colour profiles (MP4/MOV 'colr' boxes of type 'prof'/'rICC', which
   ffmpeg copies byte for byte and whose description, copyright and device
   tags are free text) are dropped: overwritten in place by a 'free' box of
@@ -42,7 +47,8 @@ the audio streams:
   stream-copy keep or silently drop data the checks above don't see).
 
 Residual limitation: identifying information inside the coded picture itself
-(faces, licence plates, burnt-in timestamps), and private data inside in-band
+(faces, licence plates, burnt-in timestamps), data hidden inside the coded
+H.264/HEVC slice data, HEVC parameter sets, and private data inside in-band
 AAC data stream / fill elements (DSE/FIL extension payloads, an in-band PCE
 when the stream's configuration does not announce one) or MP3 ancillary
 bits, is not touched.
@@ -124,6 +130,12 @@ _SEI_FILTERS = {
     "hevc": "filter_units=pass_types=0-9|16-21|32-37",
     "av1": "filter_units=pass_types=1-4|6-8",
 }
+# H.264 only, after the filter above: ffmpeg's own parser (CBS) reads each
+# SPS/PPS, in the configuration and in-band, and writes it back from its
+# fields, so bytes after a parameter set's stop bit are dropped (R3C-01).
+# With no options set it changes nothing else (a clean file comes out
+# byte for byte as without it). _check_h264_param_sets verifies the result.
+_H264_REWRITE = "h264_metadata"
 # Container suffixes per demuxer (first ffprobe format name). The output
 # muxer is chosen from the name, so they must agree (R3-14).
 _FORMAT_SUFFIXES = {
@@ -429,7 +441,10 @@ def sanitise(src: Path, dst: Path) -> Probe:
         ]
         main_codec = src_probe.video_codecs[0]
         if main_codec in _SEI_FILTERS:
-            cmd += ["-bsf:v:0", _SEI_FILTERS[main_codec]]
+            bsf = _SEI_FILTERS[main_codec]
+            if main_codec == "h264":
+                bsf += "," + _H264_REWRITE
+            cmd += ["-bsf:v:0", bsf]
         if tmp.suffix in (".mp4", ".m4v", ".mov"):
             cmd += ["-movflags", "+faststart"]  # moov first: streamable over HTTP
         cmd.append(_ff_path(tmp))
@@ -437,6 +452,8 @@ def sanitise(src: Path, dst: Path) -> Probe:
         if tmp.suffix in _FORMAT_SUFFIXES["mov"]:
             _drop_icc_profiles(tmp)
         _clean_codec_config(tmp)
+        if main_codec == "h264":
+            _check_h264_param_sets(src, tmp)
         _check_aac_configs(tmp)
         _check_packet_counts(src, tmp)
         result = probe(tmp)
@@ -677,13 +694,20 @@ def _adts_channel_config(frame: bytes) -> int:
 def _check_aac_configs(path: Path) -> None:
     """Refuse AAC whose configuration has channelConfiguration 0: it is then
     described by a program config element, whose comment_field carries up to
-    255 free bytes (an encoder name, or a device serial), also in-band."""
+    255 free bytes (an encoder name, or a device serial), also in-band.
+    Refuse an AudioSpecificConfig with data after its last field (a stream
+    copy keeps it byte for byte, R3C-01), or of a kind this tool can't parse
+    to its end (anything but AAC Main/LC/SSR/LTP, with or without SBR/PS)."""
+    from consentvid.paramsets import ParamError, aac_config_tail
+
     for st in _ffprobe_json(path, "-select_streams", "a", "-show_streams", "-show_data").get("streams", []):
         if st.get("codec_name") != "aac":
             continue
         dump = st.get("extradata")
+        asc = None
         if isinstance(dump, str) and dump.strip():
-            config = _aac_channel_config(_parse_hexdump(dump))
+            asc = _parse_hexdump(dump)
+            config = _aac_channel_config(asc)
         else:  # ADTS (MPEG-TS): the configuration is in every frame header
             config = _adts_channel_config(_first_packet(path, st.get("index")))
         if config == 0:
@@ -691,6 +715,51 @@ def _check_aac_configs(path: Path) -> None:
                 "AAC with a program config element can carry free text; transcode the audio "
                 "(e.g. -c:a aac -ac 2) or use --keep-metadata"
             )
+        if asc is None:
+            continue
+        try:
+            tail = aac_config_tail(asc)
+        except ParamError as e:
+            raise ConsentVidError(
+                f"the AAC configuration of {Path(path).name} is of a kind this tool can't check to its end ({e}); "
+                "transcode the audio (e.g. ffmpeg -i in -c:v copy -c:a aac out.mp4) or use --keep-metadata"
+            ) from None
+        if tail:
+            raise ConsentVidError(
+                f"the AAC configuration of {Path(path).name} carries data after its last field, which a "
+                "stream copy would keep; transcode the audio (e.g. ffmpeg -i in -c:v copy -c:a aac out.mp4) "
+                "or use --keep-metadata"
+            )
+
+
+def _check_h264_param_sets(src: Path, out: Path) -> None:
+    """Every H.264 SPS/PPS in the output's configuration ends at its stop bit
+    and is one of the input's, cut there (R3C-01): the rewrite must neither
+    keep bytes after the stop bit nor read them as fields."""
+    from consentvid.paramsets import ParamError, h264_config_param_sets, trim_h264_param_sets
+
+    try:
+        expected: set[bytes] = set()
+        for codec, cfg in _stream_extradata(src):
+            if codec == "h264":
+                expected |= {nal for nal, _ in trim_h264_param_sets(h264_config_param_sets(cfg))}
+        for codec, cfg in _stream_extradata(out):
+            if codec != "h264":
+                continue
+            units = h264_config_param_sets(cfg)
+            for nal, (_, cut) in zip(units, trim_h264_param_sets(units), strict=True):
+                if cut or (expected and nal not in expected):
+                    raise ConsentVidError(
+                        f"could not cut the H.264 parameter sets of {Path(src).name} at their stop bit; "
+                        "re-encode the video first (e.g. ffmpeg -i in -c:v libx264 -c:a copy out.mp4), "
+                        "or pass --keep-metadata"
+                    )
+    except ParamError as e:
+        raise ConsentVidError(
+            f"{Path(src).name} has an H.264 parameter set this tool can't parse ({e}), so it can't tell "
+            "whether data follows it; re-encode the video first (e.g. ffmpeg -i in -c:v libx264 -c:a copy "
+            "out.mp4), or pass --keep-metadata"
+        ) from None
 
 
 def _first_packet(path: Path, index) -> bytes:

@@ -56,7 +56,7 @@ consentvid contribute clip.mp4 --title "Making pasta" --tag cooking --language e
 consentvid list                                   # your videos + their consent
 consentvid attach-consent <video-uri> --replace … # change terms
 consentvid revoke <consent-uri>                   # withdraw consent
-consentvid revoke <video-uri> --delete-bytes      # withdraw everything (one commit) + delete bytes
+consentvid revoke <video-uri> --delete-bytes      # withdraw everything (one commit) + delete bytes on R2/IPFS/PeerTube (exit 3 if they stay public)
 ```
 
 ### Videos you already posted on Bluesky
@@ -90,13 +90,17 @@ you insist for that video (`--keep-metadata`, or the app's per-video "publish
 unchanged anyway"); delete the post and post a stripped copy instead. The
 app and the CLI both check box by box and frame by frame (the app runs its
 upload stripper over the post as a dry run), so they accept the plain MP4
-layout of Bluesky's own transcodes and refuse anything that could hold
-hidden data: fragmented MP4, vendor boxes or brands, ICC colour profiles,
-trailing bytes, encoder or handler names other than known fixed ones, and
+layout of Bluesky's own transcodes and refuse anything metadata writers are
+known to use: fragmented MP4, vendor boxes or brands, ICC colour profiles,
+trailing bytes, bytes after an H.264 parameter set or the AAC configuration,
+encoder or handler names other than known fixed ones, and
 in-frame data other than timing and recovery-point messages (so HDR10+,
-captions and Apple VideoToolbox's encoder data are refused too). The CLI also
-parses every box field and every SEI to the last bit (ffmpeg's own parser),
-refuses duplicate tables, and accepts ffmpeg's QuickTime output and HDR-level
+captions and Apple VideoToolbox's encoder data are refused too). Data hidden
+inside the compressed picture or sound itself (H.264/HEVC slice data, audio
+frames) is not detected. The CLI also parses every box field and every SEI to
+the last bit (ffmpeg's own parser), checks that every H.264 parameter set ends
+at its stop bit and the AAC configuration at its last field, refuses
+duplicate tables, and accepts ffmpeg's QuickTime output and HDR-level
 messages. The
 title defaults to the post's first line (the app shows it for you to edit),
 the languages to the post's. The same account checks apply as for
@@ -115,11 +119,13 @@ the data needed to play them. Location, device, owner and time metadata,
 other tracks, unreferenced media bytes and in-frame metadata units (H.264/HEVC
 SEI, AV1 metadata OBUs) are removed; VP9 frames and the audio frames are kept
 as they are. Codec configurations are cut to what their syntax defines (H.264
-SPS/PPS at their stop bit, the AAC configuration at its last field, nothing
-after the avcC/hvcC/av1C/esds structure), and reserved header fields are
+SPS/PPS at their stop bit, both in the avcC and where they are repeated inside
+frames, the avcC SPS-extension list dropped, the AAC configuration at its last
+field, nothing after the avcC/hvcC/av1C/esds structure), and reserved header fields are
 zeroed; HEVC parameter sets and the AV1 sequence header are kept whole. The result is checked against the same allowlist, and if the
 browser could read the original's dimensions it must still read them. Files it cannot clean this way
-(fragmented MP4, other codecs, Dolby Vision, WebM, MKV, AVI) are refused:
+(fragmented MP4, other codecs, Dolby Vision other than profile 8, WebM, MKV, AVI)
+are refused (Dolby Vision profile 8, iPhone HDR, is cleaned to plain HDR HEVC):
 convert to MP4, use the CLI (ffmpeg strips them), or choose to upload that
 one file unchanged. The file is
 then uploaded as a blob to **your own** PDS (`com.atproto.repo.uploadBlob`;
@@ -132,8 +138,9 @@ expected, not confirmed). From the CLI: `consentvid contribute clip.mp4 --title
 
 `login` finds your PDS from your handle (handle → DID → DID document → PDS
 endpoint, as goat and the reference clients do), so your app password is only
-ever sent to the server that hosts your account, on any PDS, not just
-bsky.social. A handle must verify both ways (DNS/HTTPS → DID, DID document →
+sent to the server that hosts the handle (or DID) you enter, or set as
+`CONSENTVID_HANDLE` (it is commented out in `.env.example`, so that `login`
+asks), on any PDS, not just bsky.social. A handle must verify both ways (DNS/HTTPS → DID, DID document →
 handle); otherwise log in with your DID. `CONSENTVID_SERVICE` overrides the
 discovered PDS (an email address as the identifier falls back to
 bsky.social). Logging in does not depend on the Bluesky AppView, and a cached
@@ -164,7 +171,11 @@ What `contribute` does:
    filler, reserved and unspecified units, AV1 metadata/padding OBUs; where
    dashcams and action cams put GPS and serials; this also drops HDR
    mastering metadata), and SEI stored in the HEVC decoder configuration
-   (overwritten with filler). Every clip is stripped, whatever
+   (overwritten with filler). H.264 SPS/PPS, in the configuration and inside
+   frames, are rewritten and cut at their stop bit, as the web app does; an
+   AAC configuration with data after its last field, or of an unusual type
+   (not AAC Main/LC/SSR/LTP, HE-AAC or HE-AAC v2), is refused (transcode the
+   audio). Every clip is stripped, whatever
    the storage kind and whatever ffprobe reports (it can't see every vendor
    box), and stripping is repeated until it changes nothing; ffmpeg is
    required. Only codecs that can be cleaned this way are copied: video
@@ -177,7 +188,8 @@ What `contribute` does:
    `--storage-value`), a file that still needs stripping is refused and a
    clean copy is written next to it: host that copy and re-run on it.
    `--keep-metadata` opts out of all of this. Not covered: anything in the
-   picture itself (faces, plates, burnt-in timestamps), in-band AAC data
+   picture itself (faces, plates, burnt-in timestamps), data hidden in
+   H.264/HEVC slice data, HEVC parameter sets (kept whole), in-band AAC data
    stream / fill elements (DSE/FIL extension payloads) or MP3 ancillary bits.
 2. **Hashes** the clean bytes and refuses to register the same bytes twice.
 3. **Validates** the records locally, *then* uploads. A record that fails
@@ -322,8 +334,14 @@ consentvid verify at://did:plc:…/org.consentvid.consentV2/…   # inspect one 
 
 `consentvid verify` exits 1 if the record is absent, invalid, stale (rolled
 back), its account is unavailable at the relay, its Bluesky post no longer
-holds its bytes, or it is a consent past its `expiresAt` ("EXPIRED: this
-consent ended at …; it grants nothing now"; `"expired"` in `--json`).
+holds its bytes, it is a consent past its `expiresAt` ("EXPIRED: this
+consent ended at …; it grants nothing now"; `"expired"` in `--json`), it is
+on the dispute list (by its URI, its account, its video's URI or its content
+hash; `--dispute-list` names another list, `--no-dispute-list` turns this
+off), or the relay names no revision for its repo, so a rollback can't be
+ruled out (`--no-rollback-check` accepts that, with a note). `verify` is not
+a full consent check: `resync` also binds the bytes to the consent and reads
+the account's signals.
 
 `resync` checks each clip against the contributor's own PDS using
 `com.atproto.sync.getRecord`. It verifies the repo commit's **signature against
@@ -345,22 +363,43 @@ usually holds the signing key: see the trust model). Outcomes:
 | `conflicting-preference` | the consent grants `training`, but the same account's `community.lexicon.preference.ai` denies it | yes |
 | `labeled` | the contributor self-labeled the video `porn`, `sexual`, `nudity` or `graphic-media` (`--include-labeled` keeps it) | yes |
 | `disputed` | on the ConsentVid [dispute list](#disputes): the clip's bytes (content hash), its video or consent record, or its contributor's account is listed because someone who appears in it, or a rights holder, disputed it. The reason is a code: `disputed-bystander`, `disputed-rights`, `disputed-minor` or `disputed-other`. `--no-dispute-list` keeps it (the output and the written manifest say so) | yes |
-| `disputed-bytes` | the same bytes (sha256) are withdrawn or disputed in another entry, or registered by more than one account | yes |
+| `disputed-bytes` | the same bytes (sha256) are withdrawn or disputed in another entry, are the bytes of a record the dispute list names by address (read from the same account's repo), or are registered by more than one account | yes |
 | `stale` | the PDS served an older repo revision than the relay has seen (`com.atproto.sync.getLatestCommit`, asked *before* the PDS): a rolled-back repo could hide a withdrawal | yes |
 | `unknown` | network error (only transport errors and 5xx/429; a malformed or rejected answer, or a TLS failure, is `invalid`) | yes (default `--strict`); `--lenient` puts it in a separate quarantine manifest, never in the dataset |
 
-`resync`, `export`, `appview export` and `consentvid.check` apply the
-project's dispute list, https://consentvid.org/disputed.json (or
+`resync`, `export`, `appview export`, `verify` and `consentvid.check` apply
+the project's dispute list, https://consentvid.org/disputed.json (or
 `$CONSENTVID_DISPUTE_LIST`, or `--dispute-list URL|FILE`). It is fetched once
 per run, with the same limits as every other untrusted read (https only, size
 and time caps, no redirects). The last good copy is cached in
 `~/.consentvid/dispute-lists/`. If the list can't be fetched, the cached copy
-is used and a warning says how old it is. With no cached copy the command
-fails rather than skip disputes: retry, or pass `--no-dispute-list`. Matching
-needs no network. The written manifest records which list was applied and its
-`updated` time. `appview index` re-reads the list at start and hourly; if it
-can't get one, the index keeps serving with the last list and `appview stats`
-says so.
+is used, a warning says how old it is, and the output says it is a cached
+copy (`"disputeList": {"stale": true, "ageSeconds": …}` in `resync --json`
+and `verify --json`). In the Python API the failure is remembered for five
+minutes within one process, so many `check` calls don't each wait for it. A
+fetched list whose `updated` is older than the cached copy's, or more than a
+day in the future, is refused as a rollback, and the cached copy is used. A
+copy fetched more than 30 days ago is refused unless you pass
+`--allow-stale-dispute-list` (every command that applies the list takes it,
+including `appview index`). With no cached copy the command fails rather than
+skip disputes: retry, or pass `--no-dispute-list`. Matching needs no network.
+The written manifest records which list was applied and its `updated` time.
+
+A clip listed by its video or consent record also takes the contributor's
+other records of the same bytes with it: `export` and `appview export` leave
+those out (the AppView also hides any other account's records of those
+bytes), and `resync` and `consentvid.check` read the listed records in the
+same account's repo and report matching clips `disputed-bytes` (if such a
+read fails, that account's clips are `unknown`).
+
+`appview index` re-reads the list at start and hourly; if it can't get one,
+the index keeps serving with the last list and `appview stats` says so.
+`appview export --dispute-list X` applies X to that export only; add
+`--store-dispute-list` to keep it in the index. Otherwise the index never
+replaces its stored list with an older one from the same source. `appview stats` shows where
+the stored list came from (`dispute_list_source`), its `updated` time, and
+when it was fetched and applied, and warns if that copy is more than 30 days
+old.
 
 The relay's `getRepoStatus` mixes two kinds of status. **Account statuses**
 (`takendown`, `suspended`, `deactivated`, `deleted`, and any value ConsentVid
@@ -452,6 +491,12 @@ and names the registered bytes (by sha256) to train on instead.
 | `pds` (`#pdsBlobRef`, V2 only) | yes: withdrawing deletes the record, and the PDS then frees the blob (expected, not confirmed) | a blob in **your own** PDS, uploaded with `com.atproto.repo.uploadBlob` and referenced by the video record only (no post, nothing in your feed). Up to 300 MB (`maxSize`; Bluesky's video limit), but a PDS may accept less (the reference PDS defaults to 5 MiB). Readers require `blob.ref` = `contentHash`, `blob.size` = `size` and the same container type (`video/matroska` = `video/x-matroska`, …). `contentUrl` is the getBlob URL. Written by the web app's "Upload from my computer" and `--storage-kind pds` / `storage="pds"`. Unavailable while the account is deactivated, deleted with it |
 | `local` | n/a | `<contentHash>.<ext>` (never your file name, which can carry the capture time and device); never dereferenceable, so excluded from datasets |
 
+`revoke --delete-bytes` deletes bytes only on R2 and PeerTube, and unpins
+IPFS pins this tool made. For a PDS blob the deletion is expected, not
+confirmed. For a self-hosted URL or a Bluesky post it says what to do and
+exits 3 (the records are withdrawn; the bytes stay public until you remove
+them).
+
 **Why not PDS blobs for everything?** (`pds` exists since 2026-11-08 for
 everyday contributors without other hosting; for research-scale files prefer
 R2/IPFS/PeerTube, for the reasons below.) A PDS blob puts the bytes in the contributor's
@@ -531,6 +576,12 @@ https://consentvid.org/disputed.json).
   (and whoever holds the DID's PLC rotation keys, often the hosting PDS) is
   trusted. A `did:web` identity belongs to whoever controls that domain's DNS
   and HTTPS at check time; losing the domain means losing the identity.
+- **The dispute list is trusted as served.** It is not signed: whoever
+  controls https://consentvid.org/disputed.json (the GitHub Pages site, its
+  DNS, the domain registration) can change or empty it for everyone. The
+  tools refuse a list older than the copy they already have, or dated more
+  than a day ahead, and stop using a cached copy after 30 days, but they
+  can't tell a genuine list from a substituted one with a newer date.
 - **Revocation is by bytes.** Withdrawing consent for a video withdraws those
   bytes everywhere: if the same sha256 appears under another account, or is
   revoked, expired or tampered with in any entry of a manifest, `resync` marks
@@ -559,9 +610,10 @@ https://consentvid.org/disputed.json).
   deletion. `resync` and `verify` ask the relay for the newest revision it
   has seen (`com.atproto.sync.getLatestCommit`) *before* reading the PDS, and
   report `stale` if the PDS's signed commit is older. If the relay names no
-  revision, the clip is `unknown` (dropped under `--strict`) unless you pass
-  `--no-rollback-check`; `--no-relay-status` turns rollback detection off and
-  says so in each result.
+  revision, `resync` reports the clip `unknown` (dropped under `--strict`)
+  and `verify` exits 1, unless you pass `--no-rollback-check`;
+  `--no-relay-status` turns rollback detection off and says so in each
+  result.
   Commits dated more than five minutes in the future are refused, so a
   forged far-future revision can't outrank honest ones. A PDS that rolls back
   before the relay has seen the newer commit is not detected.
@@ -572,7 +624,14 @@ https://consentvid.org/disputed.json).
   DID, the video's URI and content hash, and the time and reason of the
   withdrawal for 90 days, for its revocation feed and against replayed
   events; after that only the content hash and the date stay, so that copies
-  of the withdrawn bytes stay hidden. It overwrites and vacuums the rest), but
+  of the withdrawn bytes stay hidden, permanently: in the AppView no later
+  record, not even your own re-registration, makes those bytes usable again
+  (`resync` has no such list). Account rows of deleted accounts, and of
+  accounts that withdrew every record, are deleted after the same 90 days, and
+  so are consent records that have been invalid that long. The row of an
+  account that is taken down, suspended or deactivated is kept while the
+  account is inactive, so its records stay hidden. The AppView overwrites and
+  vacuums the rest), but
   deletion is not erasure: copies made before it can persist. Only the
   metadata you publish is in them (title, description, tags, hashes, storage
   pointer, consent terms). They are public on purpose (anyone can verify a
@@ -695,11 +754,18 @@ clip's content hash, its video or consent record, or the contributor's account
 (DID), with a reason code (`disputed-bystander`, `disputed-rights`,
 `disputed-minor`, `disputed-other`) and the date it was listed. It holds no
 free text, no names and no descriptions, because it is public and about
-people. CI refuses a list that breaks this format (`.github/check_disputed.py`).
+people. When listing a clip by its record address, also list its content
+hash: a record that is later deleted no longer names its bytes. Bump
+`updated` on every change, removals included: the tools refuse a list older
+than the copy they have. CI (`.github/check_disputed.py`, before every
+deploy) refuses a list that breaks this format, one whose `updated` is more
+than a day in the future, and a changed list whose `updated` is not later
+than the previous commit's.
 
 Records in someone else's repository cannot be deleted. The list only makes
 ConsentVid's tools leave the clip out: `resync` reports it `disputed` and drops
-it, `export` and `appview export` leave it out, and the AppView hides it. The
+it, `export` and `appview export` leave it out, `verify` exits 1, and the
+AppView hides it. The
 contributor's records are not changed. The [terms of
 use](https://consentvid.org/license.html#disputes) forbid using a listed clip
 whatever tool is used. How the list handles personal data is in the [privacy
@@ -925,8 +991,7 @@ npm run vectors   # after changing the record builder: refresh tests/fixtures/we
   decoded frame hashes before and after. Not covered: data hidden inside the
   kept units themselves (slice or OBU payloads), VP9 frames (copied
   unchanged), and the audio frames (AAC fill/data elements, MP3 encoder or
-  ID3 data), HEVC parameter sets and the AV1 sequence header (kept whole), and
-  H.264 SPS/PPS repeated inside frames (copied as they are). The
+  ID3 data), HEVC parameter sets and the AV1 sequence header (kept whole). The
   blob CID and size returned by `uploadBlob` must equal the local ones, and
   the PDS's sniffed `mimeType` must name the same container.
 - Strict CSP (meta tag): scripts only from the site, images only from the
@@ -949,10 +1014,13 @@ npm run vectors   # after changing the record builder: refresh tests/fixtures/we
   nobody else can claim it.
 - `deploy-pages.yml` runs npm packages only in a job that hands over nothing
   but `web/app/app.js`; a second job, which runs no third-party code,
-  assembles the site from git plus that file and refuses anything else, and
-  after deploying a third compares every served file with git. It also checks
+  assembles the site from git plus that file and refuses anything else; after
+  the deploy job, a last job compares every served file with git. It also checks
   `web/dataset.json` for common local-path patterns, handles and non-https
-  `contentUrl`s (a heuristic, not a guarantee). A compromised *bundled*
+  `contentUrl`s (a heuristic, not a guarantee), and `web/disputed.json` for
+  its format, an `updated` at most a day ahead, and, if it changed, an
+  `updated` later than in the previous commit (the assemble job checks out
+  two commits for that). A compromised *bundled*
   dependency still ends up in `app.js`: the lockfile and the 7-day cooldown
   are the defence there. The cooldown is enforced, not assumed:
   `.github/check_lock_age.mjs` refuses to build the site while any version in

@@ -88,7 +88,9 @@ export function rootFor(target) {
 // author's own: the bot must not be pulled into a stranger's thread. When
 // `target` is a reply, both the post it answers (parent) and the thread's
 // first post (root) must be the author's: the root alone is chosen by the
-// author and need not match the parent's real thread.
+// author and need not match the parent's real thread. This is the first check,
+// from the record alone; threadRoot in bot.js then reads the real chain of
+// parents, since the parent's own thread can still be a stranger's.
 export function ownThreadRoot(target, did) {
   const reply = target.record?.reply
   if (reply && didOfPostUri(reply.parent?.uri) !== did) return null

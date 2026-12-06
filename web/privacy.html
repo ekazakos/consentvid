@@ -58,13 +58,13 @@
       </div>
     </nav>
     <article class="doc">
-  <p class="small muted">Version 1.0, effective 5 December 2026. Changes get a new version number and date; earlier versions stay in the repository’s history.</p>
+  <p class="small muted">Version 1.1, effective 6 December 2026. Changes get a new version number and date; earlier versions stay in the repository’s history.</p>
 
   <h2 id="controller">Who is responsible</h2>
-  <p>The controller for the personal data described here is Evangelos Kazakos, who runs consentvid as a private, non-commercial project. Contact: <a href="mailto:evangelos.kazakos@cvut.cz">evangelos.kazakos@cvut.cz</a>. consentvid has no company, servers of its own or staff; no one else has access to the data below.</p>
+  <p>The controller for the personal data described here is Evangelos Kazakos, who runs consentvid as a private, non-commercial project. Contact: <a href="mailto:evangelos.kazakos@cvut.cz">evangelos.kazakos@cvut.cz</a>. consentvid has no company, servers of its own or staff. Apart from the service providers listed under <a href="#recipients">Who else receives data</a>, no one else has access to the data below.</p>
 
   <h2 id="website">The website</h2>
-  <p>consentvid.org is a static site hosted on GitHub Pages. It sets no cookies, runs no analytics and loads nothing from third parties. GitHub logs the IP address of every visitor for security, under its own privacy statement; consentvid has no access to those logs. A link from the bot carries a post address (<code>?post=at://did:…</code>), so GitHub’s logs can also show which post a visitor opened.</p>
+  <p>consentvid.org is a static site hosted on GitHub Pages. It sets no cookies, runs no analytics, and its pages load nothing from third parties (the consent page talks to Bluesky’s services, described below). GitHub logs the IP address of every visitor for security, under its own privacy statement; consentvid has no access to those logs. A link from the bot carries a post address (<code>?post=at://did:…</code>), so GitHub’s logs can also show which post a visitor opened.</p>
 
   <h2 id="consent-page">The consent page</h2>
   <p>The consent page (<a href="app/">consentvid.org/app</a>) runs entirely in your browser. No consentvid server receives your sign-in, your videos or your choices.</p>
@@ -72,19 +72,19 @@
     <li>To find your server, your browser sends the handle you type to Bluesky’s public API (<code>public.api.bsky.app</code>) and reads your DID document from <code>plc.directory</code>, or from your own domain for a <code>did:web</code> account.</li>
     <li>You sign in on your own server, which issues the page a session. The session is kept in your browser (IndexedDB and local storage) until you sign out.</li>
     <li>The page reads and writes records in your own account on your own server, and loads video thumbnails from Bluesky’s video CDN (<code>video.bsky.app</code>), which then sees your IP address and which videos are shown.</li>
-    <li>Files you upload are cleaned in your browser and sent only to your own server.</li>
+    <li>Files you upload are stripped of identifying metadata in your browser (unless you choose to upload one unchanged) and sent only to your own server.</li>
   </ul>
   <p>These services handle your data under their own policies; consentvid does not receive it.</p>
 
   <h2 id="public-records">What becomes public when you sign</h2>
-  <p>Signing writes a video record and a consent record into your own account. You are the one who publishes them, with your own key; consentvid does not store them. They are public by design, so that anyone can check what you agreed to: relays, Jetstream and other indexes of the network copy them. They hold the title you see and can edit, tags, languages, content labels, the content hash, size, duration and dimensions of the video, a pointer to it, your consent terms and attestations, the time of signing and your account identifier (DID). An uploaded video is stored on your own server and is public too.</p>
+  <p>Signing writes a video record and a consent record into your own account. You are the one who publishes them, with your own key; consentvid does not store them. They are public by design, so that anyone can check what you agreed to: relays, Jetstream and other indexes of the network copy them. They hold the title you see and can edit, a description if you give one, tags, languages, content labels, the content hash, file type, size, duration and dimensions of the video, a pointer to it, your consent terms and attestations, the time of signing and your account identifier (DID). An uploaded video is stored on your own server and is public too.</p>
   <p>Withdrawing deletes the records; the deletion is itself public. Copies made before it, including archives of the network’s event stream and datasets already downloaded, can persist. The <a href="license.html">terms of use</a> require dataset builders to stop using a withdrawn clip and delete it.</p>
 
   <h2 id="bot">The hashtag bot</h2>
   <p>The bot <code>@consentvid.org</code> replies at most once to a video post tagged <b>#consentvid</b> or mentioning it, with a link to the consent page. It runs on Cloudflare Workers. Purpose and legal basis: answering your request, which tagging the post is (legitimate interest, GDPR Art. 6(1)(f)).</p>
   <ul>
-    <li>For each video it handles, it stores the post addresses (which include your account identifier), your account identifier, the address of its reply, the status and timestamps.</li>
-    <li>Unanswered ones are deleted 30 days after the last attempt. After 90 days, answered ones are reduced to the video’s address, status and date, kept so that it never replies twice.</li>
+    <li>For each video it handles, it stores the post addresses (which include your account identifier), your account identifier, the address and record key of its reply, the status, the number of attempts, an error type and timestamps.</li>
+    <li>Unanswered ones are deleted 30 days after the last attempt. If it is unclear whether an attempt’s reply went out, the bot checks its own account a day after that attempt and counts the video as answered only if the reply is there. After 90 days, answered ones are reduced to the video’s address, status, number of attempts and date, kept so that it never replies twice.</li>
     <li>It keeps a daily count of replies and attempts per account for at most 3 days.</li>
     <li>Deleted rows stay restorable from Cloudflare’s database history for 7 days.</li>
     <li>Its run logs hold only counts and error types, never post addresses, account identifiers or handles.</li>
@@ -94,25 +94,26 @@
   <p>If you appear in a clip, or hold rights to it, and did not agree, write to the contact address with the post or record address and which of these applies: you appear in it, you hold rights to it, or it shows a child. You do not need to send the video or proof of identity beyond what is needed to recognise you as the person concerned.</p>
   <ul>
     <li>You get an acknowledgement within 7 days and a decision within 30 days.</li>
-    <li>The contributor is asked, through their account, to respond within 14 days. If they don’t, or if the dispute is upheld, the clip is added to the public dispute list (<a href="disputed.json"><code>disputed.json</code></a>), and the consentvid tools leave it out of every dataset by default. A clip reported as showing a child is listed at once while it is reviewed.</li>
+    <li>The contributor is asked, through their account, to respond within 14 days. If they don’t, or if the dispute is upheld, the clip is added to the public dispute list (<a href="disputed.json"><code>disputed.json</code></a>), and the consentvid tools leave it out of every dataset by default. A clip reported as showing a child is listed at once while it is reviewed, by its content hash only and without a reason code that names the report.</li>
     <li>The list holds only the clip’s content hash, a record address or, rarely, an account identifier, plus a reason code (bystander, rights, child, other) and the date. It holds no names, no text and nothing about the person who complained.</li>
-    <li>An entry is removed when the dispute is withdrawn or turns out to be unfounded; the contributor can object at the same address.</li>
+    <li>An entry is removed from the list when the dispute is withdrawn or turns out to be unfounded; the contributor can object at the same address. An upheld entry stays for as long as the clip’s records exist, and is removed on request once they are deleted. Earlier versions of the list stay visible in the repository’s public history and in copies others have made.</li>
     <li>Emails about a dispute or a request are kept while it is open and for one year after it is closed, then deleted.</li>
   </ul>
   <p>Legal basis: protecting the rights of the people concerned (legitimate interest, GDPR Art. 6(1)(f)). consentvid cannot delete records from someone else’s account; you can also report the account to its server or, on Bluesky, with Report post.</p>
 
   <h2 id="tools">The command-line tool and AppView</h2>
-  <p>The <code>consentvid</code> tool and its AppView index are software that you run yourself; consentvid does not receive what they process. The AppView keeps the addresses, account identifiers and reasons of withdrawn records for 90 days, then only the content hash and the date, so that copies of withdrawn videos stay hidden.</p>
+  <p>The <code>consentvid</code> tool and its AppView index are software that you run yourself; consentvid does not receive what they process. By default they download the dispute list from consentvid.org, so GitHub’s logs see the IP address of the computer running them (<code>--no-dispute-list</code> or a local copy avoids this). The AppView keeps the addresses, account identifiers and reasons of withdrawn records for 90 days. After that it keeps only the content hash and the date, so that copies of withdrawn videos stay hidden; those bytes then stay hidden permanently, even if the same account registers them again. After the same 90 days it also deletes what it held about a deleted account, or one that withdrew every record, and consent records that have been invalid that long. While an account is suspended, taken down or deactivated, the AppView keeps its identifier and status, so that its records stay hidden.</p>
 
   <h2 id="recipients">Who else receives data</h2>
   <ul>
-    <li><b>GitHub</b> (hosting of consentvid.org) and <b>Cloudflare</b> (the bot) process data on consentvid’s behalf. Both are based in the United States and certified under the EU-US Data Privacy Framework, which covers transfers there.</li>
+    <li><b>Cloudflare</b> runs the bot on consentvid’s behalf, under its data processing addendum. <b>GitHub</b> hosts consentvid.org and logs visitors’ IP addresses for its own security purposes, under the GitHub Privacy Statement. Both are based in the United States and certified under the EU-US Data Privacy Framework, which covers transfers there.</li>
+    <li><b>Email</b>: messages to the contact address are stored by the mail service of the Czech Technical University in Prague.</li>
     <li><b>The atproto network</b>: your own server, relays and indexes such as Bluesky’s receive your public records because you publish them.</li>
     <li>Nothing is sold, shared for advertising, or used for automated decisions about you.</li>
   </ul>
 
   <h2 id="rights">Your rights</h2>
-  <p>You can ask for access to the data consentvid holds about you, its correction or erasure, restriction of its use, a copy of it, or object to its use, by writing to the contact address. You get an answer within one month. To withdraw consent, use the Withdraw button on the consent page or <code>consentvid revoke</code>; records in your own account are under your control and you can delete them at any time. You can also complain to a data protection authority: in the Czech Republic, the Office for Personal Data Protection (<a href="https://uoou.gov.cz/en">Úřad pro ochranu osobních údajů</a>), or the authority where you live or work.</p>
+  <p>You can ask for access to the data consentvid holds about you, its correction or erasure, restriction of its use, a copy of it, or object to its use, by writing to the contact address. You get an answer within one month. Where consentvid relies on legitimate interest (the bot, the dispute list), you can object at any time by writing to the contact address; to stop the bot replying to you, block <code>@consentvid.org</code>. To withdraw consent, use the Withdraw button on the consent page or <code>consentvid revoke</code>; records in your own account are under your control and you can delete them at any time. You can also complain to a data protection authority: in the Czech Republic, the Office for Personal Data Protection (<a href="https://uoou.gov.cz/en">Úřad pro ochranu osobních údajů</a>), or the authority where you live or work.</p>
 
   <h2 id="minors">Children</h2>
   <p>consentvid is for adults: contributors must be 18 or older and attest it when they sign. Clips must not show an identifiable child, even with a parent’s permission. Report such a clip to the contact address; it is listed on the dispute list at once while the report is reviewed.</p>
@@ -124,7 +125,7 @@
   <div class="wrap">
     <p class="foot-l"><span class="wm" role="img" aria-label="consentvid"><img src="logo-small.svg" alt="" width="228" height="138"></span> <span class="muted">0.1.0</span></p>
     <p>Code under Apache-2.0 · data use governed by each clip’s consent and the <a href="license.html">terms of use</a> · <a href="privacy.html">Privacy</a> · <a href="index.html#schemas">Schemas</a> · <a href="https://github.com/ekazakos/consentvid">Code</a> · <a href="mailto:evangelos.kazakos@cvut.cz">Contact</a></p>
-    <p class="muted">No cookies, no analytics, nothing loaded from third parties. The site is hosted on GitHub Pages, which logs visitors’ IP addresses for security. Fonts: <a href="fonts/SOURCES.txt">sources and licences</a>.</p>
+    <p class="muted">No cookies, no analytics. These pages load nothing from third parties; the consent page talks to Bluesky’s services, as the <a href="privacy.html#consent-page">privacy notice</a> describes. The site is hosted on GitHub Pages, which logs visitors’ IP addresses for security. Fonts: <a href="fonts/SOURCES.txt">sources and licences</a>.</p>
   </div>
 </footer>
 </body>

@@ -594,7 +594,7 @@ test('R2P-01: wrangler.toml keeps Workers Logs on and traces (which record reque
 
 // ---------------------------------------------------------------------- R2P-06
 
-test('R2P-06: a 3rd attempt whose reply may be out is never deleted, and the video never gets a 2nd reply', async () => {
+test('R2P-06, R3B-03: a 3rd attempt whose reply went out unconfirmed is settled as answered, and the video never gets a 2nd reply', async () => {
   const db = makeD1()
   const w = world()
   let doc = 0
@@ -608,7 +608,8 @@ test('R2P-06: a 3rd attempt whose reply may be out is never deleted, and the vid
   let row = await s.getVideo(p.uri)
   assert.deepEqual([row.status, row.attempts], ['given-up', 3])
   assert.ok(row.reply_rkey)
-  // 31 days on: kept. A mention under the video gets nothing.
+  // 31 days on: the reply is found in the bot's repo, so the row counts as
+  // answered and is kept. A mention under the video gets nothing.
   w.state.search = []
   w.routes['com.atproto.repo.createRecord'] = real
   const later = NOW + 31 * DAY
@@ -616,20 +617,24 @@ test('R2P-06: a 3rd attempt whose reply may be out is never deleted, and the vid
   w.state.getPosts = [p]
   await run(db, w, { now: later })
   row = await s.getVideo(p.uri)
-  assert.equal(row.status, 'given-up')
+  assert.deepEqual([row.status, row.reply_uri], ['done', `at://${BOT}/app.bsky.feed.post/${row.reply_rkey}`])
   assert.equal(repliesTo(w, p.uri), 1)
-  // 91 days on: reduced like an answered row, still there.
+  // 91 days on: reduced like any answered row, still there.
   await run(db, w, { now: NOW + 91 * DAY })
   row = await s.getVideo(p.uri)
-  assert.deepEqual([row.target_uri, row.author_did, row.queued_at], [null, null, null])
-  assert.ok(row.reply_rkey)
+  assert.deepEqual([row.status, row.target_uri, row.author_did, row.queued_at, row.reply_rkey], ['done', null, null, null, null])
+  await run(db, w, { now: NOW + 400 * DAY })
+  assert.ok(await s.getVideo(p.uri))
+  assert.equal(repliesTo(w, p.uri), 1)
 })
 
 test('R2P-06: a skip clears the record key, so unanswered rows are still deleted after 30 days', async () => {
   const db = makeD1()
   const w = world()
-  const p = postView(ALICE, 'v1', tagged(), { labels: [{ val: 'bot' }] })
-  w.state.search = [p]
+  // Labelled a bot only by the time of the reply (labelled ones are not queued).
+  const p = postView(ALICE, 'v1', tagged())
+  w.state.getPosts = [{ ...p, author: { ...p.author, labels: [{ val: 'bot' }] } }]
+  w.routes['app.bsky.feed.searchPosts'] = () => json(200, { posts: [p] })
   await run(db, w)
   const row = await new Store(db).getVideo(p.uri)
   assert.deepEqual([row.status, row.reply_rkey], ['skipped-bot', null])

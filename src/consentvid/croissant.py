@@ -213,9 +213,10 @@ def build_manifest(
         "recordSet": [],
         "rai:dataCollection": (
             "Videos contributed by their authors via ConsentVid. Each contributor writes an "
-            "org.consentvid.video record and an org.consentvid.consent receipt to their own "
-            "ATproto repository, signed by their repository key, including an attestation "
-            "that they recorded the video or otherwise hold the right to consent."
+            "org.consentvid.videoV2 record and an org.consentvid.consentV2 receipt (version 1: "
+            "org.consentvid.video and org.consentvid.consent) to their own ATproto repository, "
+            "signed by their repository key, including an attestation that they recorded the "
+            "video or otherwise hold the right to consent."
         ),
         "rai:dataCollectionType": ["Crowdsourced"],
         "rai:personalSensitiveInformation": (

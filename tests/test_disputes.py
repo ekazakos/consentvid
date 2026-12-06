@@ -6,6 +6,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -152,6 +153,54 @@ def test_check_script_runs_without_the_package(tmp_path):
     assert no.returncode == 1 and "reason" in no.stdout
     source = script.read_text()
     assert "consentvid" not in "".join(ln for ln in source.splitlines() if ln.startswith(("import", "from")))
+
+
+def test_check_script_refuses_a_list_dated_in_the_future():
+    """The tools refuse a fetched list dated more than a day ahead
+    (disputes.MAX_FUTURE_SKEW), so CI must not publish one."""
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    assert checker.problems(text(doc(updated="2026-12-01T23:00:00.000Z")), now=now) == []
+    assert checker.problems(text(doc(updated="2026-12-02T00:00:00.000Z")), now=now) == []  # exactly a day
+    late = checker.problems(text(doc(updated="2026-12-02T00:00:01.000Z")), now=now)
+    assert late and "future" in late[0]
+    assert checker.problems(text(doc(updated="2026-12-03T00:00:00+05:00")), now=now)  # 2026-12-02T19:00Z
+    assert checker.MAX_FUTURE_SKEW == disputes.MAX_FUTURE_SKEW
+    # The clock by default.
+    assert checker.problems(text(doc(updated="2999-01-01T00:00:00.000Z")))
+
+
+def test_check_script_requires_a_changed_list_to_be_newer(tmp_path):
+    old = text(doc(entry(did=ALICE), updated=T1))
+    later = "2026-12-02T00:00:00.000Z"
+    now = datetime_utc(2026, 12, 3)
+    assert checker.problems(old, previous=old, now=now) == []  # unchanged: nothing to compare
+    added = text(doc(entry(did=ALICE), entry(did=BOB, listed_at=later), updated=later))
+    assert checker.problems(added, previous=old, now=now) == []
+    assert checker.problems(text(doc(updated=later)), previous=old, now=now) == []  # a removal, bumped
+    same_time = checker.problems(text(doc(updated=T1)), previous=old, now=now)  # a removal, not bumped
+    assert same_time and "not later" in same_time[0]
+    assert checker.problems(text(doc(entry(did=ALICE), updated=T0)), previous=old, now=now)  # back in time
+    # A reformatted file with the same content but the same time is a change too.
+    assert checker.problems(json.dumps(json.loads(old), indent=2), previous=old, now=now)
+    # A previous version with no readable time is not compared.
+    assert checker.problems(old, previous="{", now=now) == []
+
+    # The command line, as deploy-pages.yml runs it.
+    new_file, old_file = tmp_path / "new.json", tmp_path / "old.json"
+    old_file.write_text(old)
+    new_file.write_text(text(doc(updated=T1)))
+    assert checker.main(["check_disputed.py", str(new_file), "--previous", str(old_file)]) == 1
+    new_file.write_text(text(doc(updated=later)))
+    assert checker.main(["check_disputed.py", str(new_file), "--previous", str(old_file)]) == 0
+    assert checker.main(["check_disputed.py", str(new_file), "--previous"]) == 2
+
+
+def datetime_utc(*args):
+    from datetime import UTC, datetime
+
+    return datetime(*args, tzinfo=UTC)
 
 
 def test_match_covers_every_subject_and_hash_spelling():
@@ -345,7 +394,7 @@ def test_resync_uses_the_cache_when_the_list_cannot_be_fetched(monkeypatch, tmp_
     r = CliRunner().invoke(cli.main, ["resync", str(m), "--check"])
     assert r.exit_code == 1, r.output
     assert "using the cached copy from" in r.output and "LISTED" in r.output
-    assert "(cached copy fetched" in r.output
+    assert "(CACHED COPY fetched" in r.output
 
 
 def test_a_listed_entry_withdraws_its_bytes_everywhere():
@@ -517,10 +566,21 @@ def test_appview_export_applies_the_list(tmp_path, monkeypatch):
     assert r.exit_code == 0, r.output
     m = json.loads(out.read_text())
     assert m["distribution"] == [] and "Dispute list applied" in m["rai:dataReleaseMaintenancePlan"]
+    assert "Applied to this export only" in r.output
     q = CliRunner().invoke(cli.main, ["appview", "query"])
-    assert "0 result(s)" in q.output  # the index keeps the list export applied
+    assert "1 result(s)" in q.output  # R3V-04: a list named with --dispute-list is not stored
+    r = CliRunner().invoke(
+        cli.main, ["appview", "export", str(out), "--force", "--dispute-list", str(lst), "--store-dispute-list"]
+    )
+    assert r.exit_code == 0, r.output
+    q = CliRunner().invoke(cli.main, ["appview", "query"])
+    assert "0 result(s)" in q.output  # stored on request
+    stats = CliRunner().invoke(cli.main, ["appview", "stats"]).output
+    assert re.search(rf"dispute_list_source: +file {re.escape(str(lst.resolve()))}\n", stats)
     r = CliRunner().invoke(cli.main, ["appview", "export", str(out), "--force", "--no-dispute-list"])
     assert len(json.loads(out.read_text())["distribution"]) == 1
+    r = CliRunner().invoke(cli.main, ["appview", "export", str(out), "--force", "--store-dispute-list"])
+    assert r.exit_code == 2 and "needs --dispute-list" in r.output
 
 
 def test_appview_query_warns_without_a_list(tmp_path):

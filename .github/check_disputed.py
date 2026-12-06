@@ -9,13 +9,22 @@ with the standard library only: deploy-pages.yml runs this before every
 deploy, without installing anything. tests/test_disputes.py checks that
 the two agree.
 
-Usage: python3 .github/check_disputed.py web/disputed.json"""
+Two more rules, which the tools apply only to a fetched list (they refuse
+it and keep their cached copy), so a deploy must never publish one that
+breaks them:
+* 'updated' must not be more than a day in the future (UTC);
+* with --previous (the version in the previous commit), a changed list
+  must have an 'updated' strictly newer than the previous one's: the
+  tools refuse a list older than their cached copy as a rollback, and an
+  equal time would hide the change.
+
+Usage: python3 .github/check_disputed.py web/disputed.json [--previous OLD.json]"""
 
 import base64
 import json
 import re
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 VERSION = 1
 REASONS = ("disputed-bystander", "disputed-rights", "disputed-minor", "disputed-other")
@@ -32,6 +41,7 @@ B32 = re.compile(r"b[a-z2-7]+")
 RFC3339 = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,20})?(Z|[+-]\d{2}:\d{2})", re.ASCII)
 FRACTION = re.compile(r"\.(\d+)(?=[+-]\d\d:\d\d$)")
 RAW_SHA256_CID_PREFIX = b"\x01\x55\x12\x20"
+MAX_FUTURE_SKEW = timedelta(days=1)  # as consentvid.disputes
 
 
 class Bad(Exception):
@@ -102,8 +112,9 @@ def _constant(name):
     raise Bad(f"{name} is not JSON")
 
 
-def check(data):
-    """Raise Bad with the first problem of the list in ``data`` (bytes)."""
+def check(data, now=None):
+    """Raise Bad with the first problem of the list in ``data`` (bytes).
+    ``now``: the current time (default: the clock, UTC)."""
     if isinstance(data, str):
         data = data.encode("utf-8")
     if len(data) > MAX_BYTES:
@@ -121,6 +132,10 @@ def check(data):
     updated = parse_dt(doc["updated"])
     if updated is None:
         raise Bad("updated must be an atproto datetime")
+    if updated > (now or datetime.now(UTC)) + MAX_FUTURE_SKEW:
+        raise Bad(
+            f"updated {doc['updated']} is more than a day in the future (the tools would refuse the list)"
+        )
     entries = doc["entries"]
     if not isinstance(entries, list):
         raise Bad("entries must be a list")
@@ -163,27 +178,72 @@ def check(data):
     return len(entries)
 
 
-def problems(data):
-    """[] if ``data`` is a valid dispute list, else [the first problem]."""
+def check_newer(data, previous):
+    """Raise Bad if ``data`` differs from ``previous`` (the last committed
+    version, bytes) but its 'updated' is not strictly newer. Call after
+    check(data). Returns 'unchanged', 'newer', or 'not compared' when the
+    previous version's 'updated' can't be read (that version was never
+    deployable: this check refused it)."""
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    if isinstance(previous, str):
+        previous = previous.encode("utf-8")
+    if data == previous:
+        return "unchanged"
     try:
-        check(data)
+        old = json.loads(previous.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_constant)
+    except (Bad, UnicodeDecodeError, ValueError, RecursionError):
+        old = None
+    old_updated = parse_dt(old.get("updated")) if isinstance(old, dict) else None
+    if old_updated is None:
+        return "not compared"
+    new = json.loads(data.decode("utf-8"))
+    if parse_dt(new["updated"]) <= old_updated:
+        raise Bad(
+            f"the list changed but its updated ({new['updated']}) is not later than the previous version's "
+            f"({old['updated']}): bump updated on every change, removals included"
+        )
+    return "newer"
+
+
+def problems(data, previous=None, now=None):
+    """[] if ``data`` is a valid dispute list (and, with ``previous``, a
+    valid successor of it), else [the first problem]."""
+    try:
+        check(data, now=now)
+        if previous is not None:
+            check_newer(data, previous)
     except Bad as e:
         return [str(e)]
     return []
 
 
+def _read(path):
+    with open(path, "rb") as f:
+        return f.read(MAX_BYTES + 1)
+
+
 def main(argv):
-    if len(argv) != 2:
-        print("usage: check_disputed.py web/disputed.json", file=sys.stderr)
+    args = argv[1:]
+    previous_path = None
+    if len(args) == 3 and args[1] == "--previous":
+        previous_path = args[2]
+    elif len(args) != 1:
+        print("usage: check_disputed.py web/disputed.json [--previous OLD.json]", file=sys.stderr)
         return 2
+    path = args[0]
     try:
-        with open(argv[1], "rb") as f:
-            data = f.read(MAX_BYTES + 1)
+        data = _read(path)
         n = check(data)
+        against = check_newer(data, _read(previous_path)) if previous_path else None
     except (OSError, Bad) as e:
-        print(f"::error::{argv[1]}: {e}")
+        print(f"::error::{path}: {e}")
         return 1
-    print(f"{argv[1]}: valid dispute list, {n} entries")
+    if against == "not compared":
+        print(f"::warning::{path}: the previous version has no readable updated time; not compared")
+    elif against:
+        print(f"{path}: {against} (compared with the previous version)")
+    print(f"{path}: valid dispute list, {n} entries")
     return 0
 
 

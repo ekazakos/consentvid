@@ -58,7 +58,7 @@
       </div>
     </nav>
     <article class="doc">
-  <p class="small muted">Version 0.3, provisional, effective 5 December 2026. Issued by Evangelos Kazakos, maintainer of consentvid. These terms have not been reviewed by a lawyer and may change before the first dataset release. Every change gets a new version number and date, and earlier versions stay in the repository’s history. A change never widens what an existing consent record grants.</p>
+  <p class="small muted">Version 0.4, provisional, effective 6 December 2026. Issued by Evangelos Kazakos, maintainer of consentvid. These terms have not been reviewed by a lawyer and may change before the first dataset release. Every change gets a new version number and date, and earlier versions stay in the repository’s history. A change never widens what an existing consent record grants.</p>
   <p>consentvid datasets have no blanket licence. Each clip may be used only within the terms of
   its own <strong>consent record</strong>: a record in the contributor’s own ATproto repository, signed
   with that repository’s key (in manifests, the field <code>cv:consentReceipt</code>). Anyone may build a
@@ -106,8 +106,11 @@
   <a href="disputed.json"><code>consentvid.org/disputed.json</code></a>; a clip reported as showing a child
   is listed at once while it is reviewed. A decision is made within 30 days, and an entry is removed if
   the dispute is withdrawn or unfounded. <code>resync</code> and <code>export</code> leave listed clips
-  out by default. A listed clip may not be used: treat it like a withdrawn one, whether or not your tools
-  check the list. How the list handles personal data is described in the <a href="privacy.html">privacy
+  out by default, together with the contributor’s other records of the same video bytes;
+  <code>verify</code> reports them as disputed. A listed clip may not be used: treat it like a withdrawn
+  one, whether or not your tools check the list. If the dispute list can’t be fetched, the tools use
+  their last copy for at most 30 days after it was fetched; you must not use a dataset checked against
+  an older copy. How the list handles personal data is described in the <a href="privacy.html">privacy
   notice</a>.</p>
 
   <h2 id="bots">Bots, AI-usage preferences and labels</h2>
@@ -140,7 +143,8 @@
   want copied.
   Deleting or deactivating your ATproto account does <em>not</em> delete the video bytes on R2, IPFS or
   PeerTube: run <code>consentvid revoke &lt;video-uri&gt; --delete-bytes</code> for each video
-  first. Files uploaded to your Bluesky or ATproto server (your PDS) and Bluesky posts are deleted with your account; files you host anywhere else are not. IPFS copies pinned
+  first (it deletes bytes on R2 and PeerTube and unpins IPFS pins it made; bytes at a URL you host
+  you remove yourself). Files uploaded to your Bluesky or ATproto server (your PDS) and Bluesky posts are deleted with your account; files you host anywhere else are not. IPFS copies pinned
   by others cannot be recalled.</p>
 
   <h2 id="models-trained">Models trained before a withdrawal</h2>
@@ -172,7 +176,7 @@
   <div class="wrap">
     <p class="foot-l"><span class="wm" role="img" aria-label="consentvid"><img src="logo-small.svg" alt="" width="228" height="138"></span> <span class="muted">0.1.0</span></p>
     <p>Code under Apache-2.0 · data use governed by each clip’s consent and the <a href="license.html">terms of use</a> · <a href="privacy.html">Privacy</a> · <a href="index.html#schemas">Schemas</a> · <a href="https://github.com/ekazakos/consentvid">Code</a> · <a href="mailto:evangelos.kazakos@cvut.cz">Contact</a></p>
-    <p class="muted">No cookies, no analytics, nothing loaded from third parties. The site is hosted on GitHub Pages, which logs visitors’ IP addresses for security. Fonts: <a href="fonts/SOURCES.txt">sources and licences</a>.</p>
+    <p class="muted">No cookies, no analytics. These pages load nothing from third parties; the consent page talks to Bluesky’s services, as the <a href="privacy.html#consent-page">privacy notice</a> describes. The site is hosted on GitHub Pages, which logs visitors’ IP addresses for security. Fonts: <a href="fonts/SOURCES.txt">sources and licences</a>.</p>
   </div>
 </footer>
 </body>

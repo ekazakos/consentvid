@@ -150,7 +150,7 @@
           <p class="aside">If your server does not support these permissions, the page asks you before requesting a broader one.</p></li>
         <li><p><b>Choose videos.</b> Tick the video posts you want to include. Only your own posts can be registered.</p></li>
         <li><p><b>Your consent.</b> Choose what may be used (video, audio, transcript, face, voice), for which purposes, by whom and until when. You can state what compensation you expect; consentvid does not pay or enforce it. You confirm that you recorded the video or hold the rights, that you are an adult, and who appears in it.</p></li>
-        <li><p><b>Review and sign.</b> The page first downloads each video once, checks it against the post, and runs the same code that cleans uploaded files over it as a dry run, without changing anything. A post can’t be changed, so the video passes only if everything that code would remove is what Bluesky’s own processed videos carry: an empty padding box, the encoder’s name and version tag, recording times set to zero, standard track names, and frame-timing data. Anything else is refused: location, device, owner or recording-time metadata, cover art, extra or telemetry tracks, other data inside the video frames, vendor file types, and fragmented or unreadable files. You can still choose to publish that one video unchanged anyway. The alternative is to delete the post and post a cleaned copy. (The command-line tool makes its own, stricter check.)</p></li>
+        <li><p><b>Review and sign.</b> The page first downloads each video once, checks it against the post, and runs the same code that cleans uploaded files over it as a dry run, without changing anything. A post can’t be changed, so the video passes only if everything that code would remove or change is what Bluesky’s own processed videos carry: an empty padding box, the encoder’s name, version and settings tag, recording times set to zero, standard track names, track language codes, and frame-timing data. Everything else it would remove is refused: location, device, owner or recording-time metadata, cover art, extra or telemetry tracks, other data inside the video frames (including data hidden after the H.264 parameter sets), Dolby Vision metadata, vendor file types, and fragmented or unreadable files. You can still choose to publish that one video unchanged anyway. The alternative is to delete the post and post a cleaned copy. (The command-line tool makes its own, stricter check.)</p></li>
       </ol>
       </div>
       <figure class="art">
@@ -219,7 +219,7 @@
       <ol class="steps">
         <li><p>Sign in as in 01 and choose “Upload from my computer”.</p></li>
         <li><p>Choose or drop files of up to 300 MB each. Some servers accept less: one left at the reference default accepts 5 MiB. Give each file a title. Titles are published; file names are not.</p></li>
-        <li><p>Your browser removes identifying metadata before uploading, without re-encoding: for MP4 and MOV files with H.264, HEVC, AV1 or VP9 video and AAC, MP3 or Opus sound, it keeps one video track, the sound and only what playback needs, and removes location, device, owner and time metadata, other tracks, and metadata units inside H.264, HEVC and AV1 frames (VP9 frames and the sound are kept as they are). Other files (fragmented MP4, other codecs, WebM, MKV, AVI, MPEG) cannot be cleaned in the browser. Convert them to MP4, use the command line, or choose to upload that one file unchanged anyway.</p></li>
+        <li><p>Your browser removes identifying metadata before uploading, without re-encoding: for MP4 and MOV files with H.264, HEVC, AV1 or VP9 video and AAC, MP3 or Opus sound, it keeps one video track, the sound and only what playback needs, and removes location, device, owner and time metadata, other tracks, and metadata units inside H.264, HEVC and AV1 frames (VP9 frames and the sound are kept as they are). iPhone HDR video (Dolby Vision profile 8) is kept as standard HDR HEVC: only its Dolby Vision metadata is removed. Other files (fragmented MP4, other codecs, other Dolby Vision profiles, WebM, MKV, AVI, MPEG) cannot be cleaned in the browser. Convert them to MP4, use the command line, or choose to upload that one file unchanged anyway.</p></li>
         <li><p>Choose your terms and sign, as in 01.</p></li>
       </ol>
       <p class="note">Nothing is posted to your feed, but the file is public: anyone who has its address can download it, and datasets link to it. The video record stores it as a file reference (<code>#pdsBlobRef</code>) in place of a post reference.</p>
@@ -253,7 +253,7 @@
       <div class="plate-l">
       <ol class="steps">
         <li><p>Clone <a href="https://github.com/ekazakos/consentvid">github.com/ekazakos/consentvid</a>, install it with the commands under <a href="#researchers">Building a dataset</a>, and log in with an app password.</p></li>
-        <li><p>Each file is stripped with ffmpeg before upload unless you pass <code>--keep-metadata</code>. With <code>--from-post</code>, the post’s video is checked box by box and frame by frame instead, and refused if anything in it could hold hidden data.</p></li>
+        <li><p>Each file is stripped with ffmpeg before upload unless you pass <code>--keep-metadata</code>. With <code>--from-post</code>, the post’s video is checked box by box and frame by frame instead, and refused if it holds anything a metadata writer is known to use, including bytes after an H.264 parameter set or the AAC configuration. Data hidden inside the compressed picture or sound itself is not detected.</p></li>
         <li><p><code>--storage-kind</code> chooses where the file goes: <code>pds</code> (as in 02), <code>r2</code>, <code>ipfs</code>, <code>peertube</code> or <code>url</code>. Without it the configured default is used. If none is configured the file stays local, and a shared dataset cannot use a local file.</p></li>
         <li><p><code>contribute_many</code> works through files one at a time, paced under your server’s write limits, and resumes when re-run.</p></li>
       </ol>
@@ -274,7 +274,7 @@
 <b>consentvid</b> list                                   <span class="c"># your videos + their consent</span>
 <b>consentvid</b> attach-consent &lt;video-uri&gt; --replace … <span class="c"># change terms</span>
 <b>consentvid</b> revoke &lt;consent-uri&gt;                   <span class="c"># withdraw consent</span>
-<b>consentvid</b> revoke &lt;video-uri&gt; --delete-bytes      <span class="c"># withdraw everything (one commit) + delete bytes</span></code></pre>
+<b>consentvid</b> revoke &lt;video-uri&gt; --delete-bytes      <span class="c"># withdraw everything (one commit) + delete bytes on R2/IPFS/PeerTube</span></code></pre>
         </div>
         <div class="term">
           <p class="term-h" id="t-py">Python</p>
@@ -310,10 +310,10 @@ results = s.contribute_many(paths, terms=terms, title_for=<span class="kw">lambd
       <div class="plate-l">
       <ol class="steps">
         <li><p>Post a video with <b>#consentvid</b> or mentioning <b>@consentvid.org</b>, or reply to your own video post mentioning @consentvid.org.</p></li>
-        <li><p>The bot replies at most once, usually within a minute or two, with a link that opens the consent page with that video already selected. It does not reply to posts over 48 hours old, to posts where replies are restricted, or to videos you have already contributed.</p></li>
+        <li><p>The bot replies at most once, usually within a minute or two, with a link that opens the consent page with that video already selected. It does not reply to posts over 48 hours old, to posts where replies are restricted, or to video posts you have already contributed from.</p></li>
         <li><p>Sign in as the post’s author and continue as in 01.</p></li>
       </ol>
-      <p class="note">The bot posts from its own account and never writes to yours; the records are written when you sign in. It ignores mentions under other people’s videos and never replies inside someone else’s thread. For each video it handles, it keeps the post addresses (which include your account ID), your account ID, the address of its reply, the status and timestamps. Unanswered ones are deleted 30 days after the last attempt; after 90 days, answered ones are reduced to the video’s address, status and date, kept so it never replies twice. It also keeps a daily count of replies and attempts per account for at most 3 days. Deleted rows stay restorable from Cloudflare’s database history for 7 days. Its run logs hold only counts and error types, never post addresses, account IDs or handles.</p>
+      <p class="note">The bot posts from its own account and never writes to yours; the records are written when you sign in. It ignores mentions under other people’s videos and never replies inside someone else’s thread. For each video it handles, it keeps the post addresses (which include your account ID), your account ID, the address and record key of its reply, the status, the number of attempts, an error type and timestamps. Unanswered ones are deleted 30 days after the last attempt; if it is unclear whether an attempt’s reply went out, the bot checks its own account a day later and counts the video as answered only if the reply is there. After 90 days, answered ones are reduced to the video’s address, status, number of attempts and date, kept so it never replies twice. It also keeps a daily count of replies and attempts per account for at most 3 days. Deleted rows stay restorable from Cloudflare’s database history for 7 days. Its run logs hold only counts and error types, never post addresses, account IDs or handles.</p>
       </div>
       <figure class="art">
         <div class="post">
@@ -362,7 +362,7 @@ results = s.contribute_many(paths, terms=terms, title_for=<span class="kw">lambd
     </div>
     <div class="sec-more">
       <p><code>export</code> writes a Croissant 1.0 manifest with responsible-AI fields. <code>resync</code> fetches each record from the contributor’s own server with its signed commit and Merkle proof, and checks the signature against the account’s key, so relays, mirrors and caches do not have to be trusted. The account’s host usually holds that key (see <a href="#limits">Limitations</a>).</p>
-      <p>Only clips reported <code>valid</code> are kept in the cleaned manifest. <code>--include-labeled</code> keeps labelled clips. <code>--lenient</code> keeps clips that could not be checked (<code>unknown</code>); use it only on manifests you built yourself, since a contributor’s server can make its clips uncheckable, and the terms of use require dropping them. To cite a dataset, use the <code>citeAs</code> field of its manifest.</p>
+      <p>Only clips reported <code>valid</code> are kept in the cleaned manifest. <code>--include-labeled</code> keeps labelled clips. <code>--lenient</code> doesn’t count clips that could not be checked (<code>unknown</code>) as dropped; with <code>--write</code> it puts them in a separate quarantine file, never in the dataset. Re-run resync on that file later: a contributor’s server can make its clips uncheckable. To cite a dataset, use the <code>citeAs</code> field of its manifest.</p>
     </div>
 
     <figure>
@@ -438,12 +438,16 @@ results = s.contribute_many(paths, terms=terms, title_for=<span class="kw">lambd
           <tr><th scope="row"><code>expired</code></th><td class="io">dropped</td><td>past the end date</td></tr>
           <tr><th scope="row"><code>modified</code></th><td class="io">dropped</td><td>a record changed since export, or the manifest disagrees with it</td></tr>
           <tr><th scope="row"><code>invalid</code></th><td class="io">dropped</td><td>fails validation or proof verification</td></tr>
+          <tr><th scope="row"><code>unattested</code></th><td class="io">dropped</td><td>below the capture provenance asked for with <code>--min-provenance</code></td></tr>
           <tr><th scope="row"><code>unavailable</code></th><td class="io">dropped</td><td>the post is deleted, or the account is deactivated, suspended or taken down</td></tr>
+          <tr><th scope="row"><code>unbound</code></th><td class="io">dropped</td><td>a C2PA-stamped file: the consent stands, but nothing binds this file’s bytes to it</td></tr>
           <tr><th scope="row"><code>bot-account</code></th><td class="io">dropped</td><td>the contributor’s profile carries the bot label</td></tr>
           <tr><th scope="row"><code>conflicting-preference</code></th><td class="io">dropped</td><td>the consent grants training but the account’s AI-usage preference denies it</td></tr>
           <tr><th scope="row"><code>labeled</code></th><td class="io">kept only with <code>--include-labeled</code></td><td>the contributor labelled the video as adult or graphic content</td></tr>
+          <tr><th scope="row"><code>disputed</code></th><td class="io">dropped</td><td>on the project’s dispute list: someone who appears in the clip, or a rights holder, disputed it</td></tr>
+          <tr><th scope="row"><code>disputed-bytes</code></th><td class="io">dropped</td><td>the same video bytes as a withdrawn or disputed clip, or registered by more than one account</td></tr>
           <tr><th scope="row"><code>stale</code></th><td class="io">dropped</td><td>the server served an older version of the repository than the relay has seen</td></tr>
-          <tr><th scope="row"><code>unknown</code></th><td class="io">kept only with <code>--lenient</code></td><td>network error; dropped by default</td></tr>
+          <tr><th scope="row"><code>unknown</code></th><td class="io">dropped (quarantined with <code>--lenient</code>)</td><td>network error: the clip could not be checked</td></tr>
         </tbody>
       </table>
     </figure>
@@ -462,10 +466,10 @@ results = s.contribute_many(paths, terms=terms, title_for=<span class="kw">lambd
       <div><dt>A signature is not proof of truth.</dt><dd>It shows which account made a statement, not that the person filmed the clip, is an adult, or that people in it agreed. Capture-time provenance (C2PA bound to the account) is not verified yet.</dd></div>
       <div><dt>The hosting server usually holds the key.</dt><dd>On bsky.social and most hosts, the server operator holds the account’s signing key. Verification makes you independent of relays and mirrors, not of the host.</dd></div>
       <div><dt>Withdrawal does not reach existing copies.</dt><dd>Datasets downloaded before a withdrawal keep their files until their users run resync. The terms of use require them to do that and to delete withdrawn clips. Under the terms, a model trained on a clip that resync reported as valid at the time <a href="license.html#models-trained">does not have to be destroyed</a> after a later withdrawal, following GDPR Art. 7(3). No new use of a withdrawn clip is allowed.</dd></div>
-      <div><dt>Metadata removal does not touch the picture.</dt><dd>Faces, number plates and burnt-in timestamps stay. In the browser only MP4 and MOV with common codecs are rewritten; the command line handles other files with ffmpeg. Residues can stay inside the kept compressed data in both: for example the AAC encoder name in the first audio frame, MP3 encoder tags, and anything hidden in the picture or sound data itself. Metadata already in a Bluesky post cannot be removed without changing the post.</dd></div>
+      <div><dt>Metadata removal does not touch the picture.</dt><dd>Faces, number plates and burnt-in timestamps stay. In the browser only MP4 and MOV with common codecs are rewritten; the command line handles other files with ffmpeg. Residues can stay inside the kept compressed data in both: in the picture’s slice data, in HEVC parameter sets and in the audio frames (for example the AAC encoder name in the first audio frame, or MP3 encoder tags). Metadata already in a Bluesky post cannot be removed without changing the post.</dd></div>
       <div><dt>Deleting your account does not delete every copy.</dt><dd>Your server deletes its own files with the account. Bytes on R2, IPFS or PeerTube need <code>consentvid revoke --delete-bytes</code> first, and IPFS copies pinned by others cannot be recalled.</dd></div>
       <div><dt>Nothing enforces the terms technically.</dt><dd>They bind only dataset builders who choose to follow them and to run resync.</dd></div>
-      <div><dt>Disputes go through the maintainer.</dt><dd>Someone who appears in a video, or holds rights to it, can <a href="license.html#disputes">dispute it by email</a>; if the contributor doesn’t respond or the dispute is upheld, the clip goes on a public dispute list that the tools leave out by default. The contributor’s records stay in their account, and the list binds only those who follow the terms. <a href="#next">A labeler for signed objections is planned.</a></dd></div>
+      <div><dt>Disputes go through the maintainer.</dt><dd>Someone who appears in a video, or holds rights to it, can <a href="license.html#disputes">dispute it by email</a>; if the contributor doesn’t respond or the dispute is upheld, the clip goes on a public dispute list that the tools leave out by default. The contributor’s records stay in their account, and the list binds only those who follow the terms. The list is fetched from consentvid.org and is not signed: the tools refuse a list older than the copy they already have, and stop using a cached copy after 30 days. <a href="#next">A labeler for signed objections is planned.</a></dd></div>
     </dl>
   </div>
 </section>
@@ -511,7 +515,7 @@ results = s.contribute_many(paths, terms=terms, title_for=<span class="kw">lambd
     <p class="foot-l"><span class="wm" role="img" aria-label="consentvid"><img src="logo-small.svg" alt="" width="228" height="138"></span> <span class="muted">0.1.0</span></p>
     <p id="contact">consentvid is developed by Evangelos Kazakos, who is currently at the Czech Technical University in Prague. Contact: <a href="mailto:evangelos.kazakos@cvut.cz">evangelos.kazakos@cvut.cz</a>. Code and issues: <a href="https://github.com/ekazakos/consentvid">github.com/ekazakos/consentvid</a>.</p>
     <p>Code under Apache-2.0. Data use is governed by each clip’s consent and the <a href="license.html">terms of use</a>. <a href="privacy.html">Privacy notice</a>.</p>
-    <p class="muted">No cookies, no analytics, nothing loaded from third parties. The site is hosted on GitHub Pages, which logs visitors’ IP addresses for security. Fonts: <a href="fonts/SOURCES.txt">sources and licences</a>.</p>
+    <p class="muted">No cookies, no analytics. These pages load nothing from third parties; the consent page talks to Bluesky’s services, as the <a href="privacy.html#consent-page">privacy notice</a> describes. The site is hosted on GitHub Pages, which logs visitors’ IP addresses for security. Fonts: <a href="fonts/SOURCES.txt">sources and licences</a>.</p>
   </div>
 </footer>
 </body>

@@ -68,7 +68,9 @@ jobs:
           retention-days: 1
 
   # Runs no third-party code: a fresh checkout of web/ exactly as in git,
-  # plus the one built file. Nothing else can reach the published site.
+  # plus the one built file. Nothing else is copied into the site; the
+  # verify job checks what was served (after it is live; the github-pages
+  # environment reviewer is the gate before publication).
   assemble:
     name: Assemble the site from git
     needs: build
@@ -82,10 +84,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The previous commit too: its web/disputed.json is what a changed
+          # list must be newer than.
+          fetch-depth: 2
       - name: Refuse to publish a sample manifest that leaks local paths
         run: python3 .github/check_dataset.py web/dataset.json
-      - name: Refuse to publish a malformed dispute list
-        run: python3 .github/check_disputed.py web/disputed.json
+      # The tools refuse a fetched list older than their cached copy, or
+      # dated more than a day ahead, so neither may be published.
+      - name: Refuse to publish a malformed dispute list, or one that goes back in time
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify --quiet 'HEAD~1^{commit}' > /dev/null \
+             && git cat-file -e 'HEAD~1:web/disputed.json' 2> /dev/null; then
+            git show 'HEAD~1:web/disputed.json' > "$RUNNER_TEMP/disputed.previous.json"
+            python3 .github/check_disputed.py web/disputed.json --previous "$RUNNER_TEMP/disputed.previous.json"
+          else
+            echo "No web/disputed.json in the previous commit: nothing to compare with."
+            python3 .github/check_disputed.py web/disputed.json
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: app-js

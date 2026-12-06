@@ -16,17 +16,35 @@ if (!lockPath || !(days >= 0)) {
 }
 const REGISTRY = 'https://registry.npmjs.org/'
 const lock = JSON.parse(readFileSync(lockPath, 'utf8'))
-const wanted = new Map() // name -> Set of versions
-for (const [path, entry] of Object.entries(lock.packages ?? {})) {
+// npm ci installs what `resolved` and `integrity` name, not what `version`
+// says, so each entry must point at the registry's own tarball for its
+// version, and its hash is compared with the registry's below.
+if (!(lock.lockfileVersion >= 2) || typeof lock.packages !== 'object' || lock.packages === null) {
+  console.error(`${lockPath}: needs lockfileVersion 2 or 3 with a "packages" map`)
+  process.exit(1)
+}
+const wanted = new Map() // name -> Map(version -> integrity)
+for (const [path, entry] of Object.entries(lock.packages)) {
   if (!path || entry.link) continue
-  if (!entry.resolved?.startsWith(REGISTRY)) {
-    console.error(`${path}: not from ${REGISTRY} (${entry.resolved ?? 'no resolved URL'})`)
+  const name = entry.name ?? path.slice(path.lastIndexOf('node_modules/') + 'node_modules/'.length)
+  const base = name.slice(name.lastIndexOf('/') + 1)
+  const expected = `${REGISTRY}${name}/-/${base}-${entry.version}.tgz`
+  if (entry.resolved !== expected) {
+    console.error(`${path}: resolved ${entry.resolved ?? '(none)'} is not ${expected}`)
     process.exitCode = 1
     continue
   }
-  const name = entry.name ?? path.slice(path.lastIndexOf('node_modules/') + 'node_modules/'.length)
-  if (!wanted.has(name)) wanted.set(name, new Set())
-  wanted.get(name).add(entry.version)
+  if (!entry.integrity?.startsWith('sha512-')) {
+    console.error(`${path}: no sha512 integrity`)
+    process.exitCode = 1
+    continue
+  }
+  if (!wanted.has(name)) wanted.set(name, new Map())
+  wanted.get(name).set(entry.version, entry.integrity)
+}
+if (wanted.size === 0) {
+  console.error(`${lockPath}: no packages to check`)
+  process.exit(1)
 }
 
 const cutoff = Date.now() - days * 86400_000
@@ -38,11 +56,16 @@ async function check(name) {
     try {
       const res = await fetch(url, { headers: { accept: 'application/json' }, redirect: 'error' })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const time = (await res.json()).time ?? {}
-      for (const v of wanted.get(name)) {
+      const doc = await res.json()
+      const time = doc.time ?? {}
+      for (const [v, integrity] of wanted.get(name)) {
         const t = Date.parse(time[v])
         if (!Number.isFinite(t)) throw new Error(`no publish time for ${v}`)
         if (t > cutoff) young.push(`${name}@${v} (published ${time[v]})`)
+        if (doc.versions?.[v]?.dist?.integrity !== integrity) {
+          console.error(`${name}@${v}: locked integrity differs from the registry's`)
+          process.exitCode = 1
+        }
       }
       return
     } catch (e) {

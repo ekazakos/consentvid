@@ -1878,13 +1878,15 @@ def test_verify_command_separates_relay_processing_from_account_status(monkeypat
     assert text in r.output
 
 
-@pytest.mark.parametrize("flags, witness, note", [
-    ([], None, "rollback not checked: the relay named no revision for this repo"),
-    (["--no-relay-status"], "3maaaaaaaaaa2", "rollback not checked: relay checks are off"),
-    ([], "3maaaaaaaaaa2", None),
+@pytest.mark.parametrize("flags, witness, note, code", [
+    ([], None, "rollback not checked: the relay named no revision for this repo", 1),
+    (["--no-rollback-check"], None, "rollback not checked: the relay named no revision for this repo", 0),
+    (["--no-relay-status"], "3maaaaaaaaaa2", "rollback not checked: relay checks are off", 0),
+    ([], "3maaaaaaaaaa2", None, 0),
 ])
-def test_verify_command_says_when_rollback_was_not_checked(monkeypatch, flags, witness, note):
-    """R2V-04: `verify` reports an unchecked rollback like resync does."""
+def test_verify_command_says_when_rollback_was_not_checked(monkeypatch, flags, witness, note, code):
+    """R2V-04: `verify` reports an unchecked rollback like resync does, and
+    (R3C-03) exits 1 for it unless --no-rollback-check."""
     from conftest import consent_record
     from consentvid import resync
     from consentvid import verify as vf
@@ -1896,13 +1898,15 @@ def test_verify_command_says_when_rollback_was_not_checked(monkeypatch, flags, w
     resync.clear_relay_cache()
     uri = f"at://{ALICE}/org.consentvid.consent/{K1}"
     r = run("verify", uri, *flags)
-    assert r.exit_code == 0, r.output
+    assert r.exit_code == code, r.output
     if note:
-        assert f"note: {note}" in r.output
+        assert f"{'ROLLBACK UNCHECKED' if code else 'note'}: {note}" in r.output
     else:
         assert "rollback not checked" not in r.output
-    j = json.loads(run("verify", uri, "--json", *flags).output)
-    assert j["rollbackNote"] == note
+    jr = run("verify", uri, "--json", *flags)
+    assert jr.exit_code == code
+    j = json.loads(jr.output)
+    assert j["rollbackNote"] == note and j["rollbackUnchecked"] is bool(code)
 
 
 @pytest.mark.parametrize("expires_at, expired", [("2026-01-02T00:00:00.000Z", True), ("2999-01-01T00:00:00.000Z", False)])

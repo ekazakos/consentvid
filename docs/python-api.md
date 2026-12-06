@@ -121,7 +121,10 @@ references any more, `bytes_deleted` is False and `bytes_deletion_expected`
 is True: your PDS frees the blob on its own, unless another record of yours
 (a Bluesky post of the same file, say) still references it, and this can't
 be confirmed. Self-hosted URLs, Bluesky posts and local files are left to
-you.
+you. When `delete_bytes=True` but the bytes stay public (a self-hosted URL,
+a Bluesky post), `bytes_deleted` and `bytes_deletion_expected` are both
+False and `bytes_note` says what to do (it is also logged as a warning); the
+CLI's `revoke --delete-bytes` exits 3 in that case.
 
 ## Look
 
@@ -140,9 +143,15 @@ content hash, video or consent URI, or contributor DID is on it is
 `disputed-other`). The list comes from `$CONSENTVID_DISPUTE_LIST`, else
 https://consentvid.org/disputed.json; a fetched list is reused for five
 minutes within one process. If it can't be fetched, the last cached copy is
-used (with a warning); with no cached copy, `check` raises
-`consentvid.disputes.DisputeListError`. To check many clips against one
-copy, load it once and pass it in:
+used (with a warning) and no new fetch is tried for five minutes;
+`r.dispute_list_stale` is True and `r.dispute_list_age_s` gives the copy's
+age in seconds. A fetched list older than the cached copy, or dated more
+than a day ahead, is refused and the cached copy is used. A cached copy
+fetched more than 30 days ago raises `consentvid.disputes.DisputeListError`
+unless you pass `allow_stale_dispute_list=True`; with no copy at all,
+`check` raises it in any case. A clip with the same bytes as a record the
+list names by URI (in the same repo) is `"disputed-bytes"`. For many checks,
+load the list once and pass it in:
 
 ```python
 from consentvid import disputes

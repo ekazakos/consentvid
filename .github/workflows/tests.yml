@@ -106,7 +106,11 @@ jobs:
         run: |
           set -euo pipefail
           allowed='^(\.github/workflows/[a-z-]+\.yml|\.github/dependabot\.yml|\.github/CODEOWNERS|\.github/check_dataset\.py|\.github/check_disputed\.py|\.github/check_lock_age\.mjs|\.github/requirements/[a-z-]+\.(in|txt)|\.gitignore|\.env\.example|(app|bot)/\.npmrc|bot/\.gitignore|web/\.well-known/security\.txt)$'
-          dotted=$(git ls-files | grep -E '(^|/)\.' | grep -v -E "$allowed" || true)
-          named=$(git ls-files | grep -i -E '(^|/)(agents?|claude|gemini|qwen|copilot-instructions)(\.local)?\.md$|(^|/)\.?(cursorrules|windsurfrules|clinerules|rules|goosehints|mcp\.json)$|(^|/)(makefile|justfile|lefthook\.ya?ml|mise\.toml|pip\.conf|uv\.toml|opencode\.json|\.pre-commit-config\.yaml)$' || true)
+          # Paths are read NUL-separated, so git never quotes them (it would
+          # for non-ASCII, quotes or backslashes, hiding them from the regexes).
+          if [ "$(git ls-files -z | tr -cd '\n' | wc -c)" -ne 0 ]; then echo "::error::a committed path contains a newline"; exit 1; fi
+          files=$(git ls-files -z | tr '\0' '\n')
+          dotted=$(printf '%s\n' "$files" | grep -E '(^|/)\.' | grep -v -E "$allowed" || true)
+          named=$(printf '%s\n' "$files" | grep -i -E '(^|/)(agents?|claude|gemini|qwen|crush|warp|copilot-instructions)(\.local|\.override)?\.md$|(^|/)\.?(cursorrules|windsurfrules|clinerules|rules|goosehints|mcp\.json)$|(^|/)(makefile|justfile|lefthook\.ya?ml|mise\.toml|pip\.conf|uv\.toml|opencode\.jsonc?|\.pre-commit-config\.yaml)$' || true)
           bad=$(printf '%s\n%s\n' "$dotted" "$named" | sed '/^$/d' | sort -u)
           if [ -n "$bad" ]; then echo "::error::agent/IDE/tool config or an unlisted dotfile is committed:"; echo "$bad"; exit 1; fi

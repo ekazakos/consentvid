@@ -30,10 +30,12 @@
 //     (uuid, chan, chnl, ICC colr, ...) are dropped. The QuickTime vendor
 //     field, the compressorname and quality fields are zeroed;
 //   * codec configurations cut to what their syntax defines (R2W-05): each
-//     H.264 SPS and PPS ends at its stop bit, the AAC AudioSpecificConfig
-//     at its last field, and bytes after an avcC, hvcC, av1C, vpcC, dOps or
-//     esds structure are not copied. HEVC parameter sets and the AV1
-//     sequence header are kept whole (not parsed);
+//     H.264 SPS and PPS ends at its stop bit, in avcC and also when it is
+//     repeated inside the frames (R3W-01), the avcC SPS-extension list is
+//     dropped, the AAC AudioSpecificConfig ends at its last field, and bytes
+//     after an avcC, hvcC, av1C, vpcC, dOps or esds structure are not
+//     copied. HEVC parameter sets and the AV1 sequence header are kept
+//     whole (not parsed);
 //   * reserved and pre_defined header fields (mvhd, tkhd, mdhd, vmhd, smhd,
 //     sample entries, avcC, av1C) are zeroed or set to their defined value.
 // What necessarily stays, because playback needs it: handler types, track
@@ -56,7 +58,11 @@
 //     camera serials or GPS, and encoder settings strings), filler and
 //     unspecified units, and AV1 metadata and padding OBUs are removed; the
 //     sample sizes and chunk offsets are rebuilt. VP9 frames are copied
-//     as they are.
+//     as they are;
+//   * Dolby Vision profile 8 (8.1, 8.2, 8.4: HDR10, SDR or HLG base layer,
+//     the iPhone's HDR video): its dvcC/dvvC box and its RPU units (HEVC
+//     type 62, removed with the units above) are dropped, and a dvh1 / dvhe
+//     sample entry becomes hvc1 / hev1, leaving plain HEVC (R3W-02).
 //
 // What is refused (Mp4Error):
 //   * files that are not ISO-BMFF, have a broken or truncated box or
@@ -65,16 +71,18 @@
 //   * fragmented MP4 (moof or mvex);
 //   * no video track; a video track in any codec other than H.264 (avc1,
 //     avc3), HEVC (hvc1, hev1), AV1 (av01) or VP9 (vp09), e.g. MJPEG,
-//     MPEG-4 Part 2, ProRes; Dolby Vision (a dvcC/dvvC/dvwC configuration),
-//     which would lose its enhancement data;
+//     MPEG-4 Part 2, ProRes; Dolby Vision other than profile 8 with an
+//     HDR10, SDR or HLG base layer (profiles 5 and 7, a dvwC box, an
+//     unreadable configuration), which would lose its enhancement data;
 //   * a sound track in any codec other than AAC or MP3 in 'mp4a', or Opus
 //     (e.g. PCM, ALAC, AC-3, AMR); AAC with a program config element
 //     (channelConfiguration 0, whose comment field holds free text);
 //   * a kept track with several sample descriptions, or with media in
 //     another file (a dref entry that is not self-contained);
-//   * a missing or malformed codec configuration, malformed NAL / OBU
-//     lengths in the kept video frames, and a video frame made only of
-//     units that are removed.
+//   * a missing or malformed codec configuration, an H.264 SPS or PPS (in
+//     avcC or in a frame) this code cannot parse to its stop bit, malformed
+//     NAL / OBU lengths in the kept video frames, and a video frame made
+//     only of units that are removed.
 // The result is then audited: its whole box tree must be on the allowlist,
 // every table and chunk must lie inside it, and gates.scanMetadata must
 // find nothing. The same code, as a dry run, is the check of an already
@@ -104,7 +112,8 @@ export class Mp4Error extends Error {}
 // zero creation and modification times; handler names VideoHandler /
 // SoundHandler; the compressorname "Lavc<version> <encoder>"; and in the
 // frames, SEI buffering period, picture timing and recovery point messages
-// (size-capped) and x264 / x265 encoder-settings strings, and filler data.
+// (size-capped) and x264 / x265 encoder-settings strings (in their own
+// shape: see encoderSettings), and filler data.
 // Track languages are treated as benign (a closed list of language codes,
 // at most the device's language setting). Everything else (another box,
 // brand, name, SEI type, AV1 metadata OBU, reserved field, trailing byte)
@@ -145,15 +154,31 @@ const SEI_BENIGN_SIZE = { 0: 32, 1: 32, 6: 8 }
 
 const hexOf = (a) => Array.from(a, (x) => x.toString(16).padStart(2, '0')).join('')
 
+// The settings string x264 and x265 write (R3W-03): a header of at most 200
+// characters ("x264 - core 164 r3108 31e19f9 - H.264/MPEG-4 AVC codec -
+// ..."), then " - options: " and the options separated by single spaces,
+// each key=value (x265 also writes bare flags such as no-wpp); at most
+// 4096 bytes in all (Bluesky's x264 strings are about 730).
+const ENCODER_SETTINGS_MAX = 4096
+const ENCODER_OPTION = /^[a-z0-9][a-z0-9_-]*(=[0-9A-Za-z.:,/_+-]*)?$/
+
+function encoderSettings(text, prefix) {
+  if (!text.startsWith(prefix)) return false
+  const at = text.indexOf(' - options: ')
+  if (at < 0 || at > 200) return false
+  const options = text.slice(at + 12).split(' ')
+  return options.every((o) => ENCODER_OPTION.test(o) && (prefix.startsWith('x265') || o.includes('=')))
+}
+
 function seiMessageBenign(rbsp, type, a, z) {
   if (type in SEI_BENIGN_SIZE) return z - a <= SEI_BENIGN_SIZE[type]
-  if (type !== 5 || z - a < 16 || z - a > 8192) return false
+  if (type !== 5 || z - a < 16 || z - a > 16 + ENCODER_SETTINGS_MAX) return false
   const prefix = ENCODER_SEI[hexOf(rbsp.subarray(a, a + 16))]
   if (!prefix) return false
   let end = z
   while (end > a + 16 && rbsp[end - 1] === 0) end--
   for (let i = a + 16; i < end; i++) if (rbsp[i] < 0x20 || rbsp[i] > 0x7e) return false
-  return String.fromCharCode(...rbsp.subarray(a + 16, a + 16 + prefix.length)) === prefix
+  return encoderSettings(String.fromCharCode(...rbsp.subarray(a + 16, end)), prefix)
 }
 
 /** Records a removed SEI NAL unit's payload (header bytes excluded). */
@@ -180,8 +205,14 @@ function fillerBenign(payload) {
 const TOOL = 'use the consentvid command-line tool'
 const VIDEO_CODECS = new Set(['avc1', 'avc3', 'hvc1', 'hev1', 'av01', 'vp09'])
 const AUDIO_CODECS = new Set(['mp4a', 'Opus'])
-const CONFIG_OF = { avc1: 'avcC', avc3: 'avcC', hvc1: 'hvcC', hev1: 'hvcC', av01: 'av1C', vp09: 'vpcC', Opus: 'dOps' }
+const CONFIG_OF = { avc1: 'avcC', avc3: 'avcC', hvc1: 'hvcC', hev1: 'hvcC', dvh1: 'hvcC', dvhe: 'hvcC', av01: 'av1C', vp09: 'vpcC', Opus: 'dOps' }
 const DOLBY_VISION = new Set(['dvcC', 'dvvC', 'dvwC'])
+// Dolby Vision profile 8 (see dolbyVisionBaseLayer): its HEVC sample entry
+// types and the plain HEVC types they become, the sample entry types it is
+// accepted in, and the base layers accepted (HDR10, SDR, HLG).
+const DV_ENTRY = { dvh1: 'hvc1', dvhe: 'hev1' }
+const DV_HEVC = new Set(['hvc1', 'hev1', 'dvh1', 'dvhe'])
+const DV_BASE_LAYERS = new Set([1, 2, 4])
 const STBL_KEEP = new Set(['stsd', 'stts', 'ctts', 'stsc', 'stsz', 'stz2', 'stco', 'co64', 'stss', 'sdtp', 'sgpd', 'sbgp'])
 // Sample-group description entry sizes of the groupings that are kept.
 const GROUPS = { roll: 2, prol: 2, 'rap ': 1, sync: 1 }
@@ -657,15 +688,18 @@ function avcC(c, ctx) {
   i += 1
   list(c[i - 1], 8, parts, 'pps')
   // The extension exists for every profile but Baseline, Main and Extended.
+  // Its chroma and bit-depth fields are kept; its SPS-extension list (NAL
+  // type 13) is not (R3W-01): it only serves auxiliary (alpha) pictures,
+  // whose NAL units (type 19) the frames lose anyway, and it is free space.
   if (![66, 77, 88].includes(c[1]) && i + 4 <= c.length) {
     const at = i
     try {
-      const fixed = Uint8Array.of(0xfc | (c[i] & 3), 0xf8 | (c[i + 1] & 7), 0xf8 | (c[i + 2] & 7), c[i + 3])
-      const ext = [fixed]
+      const fixed = Uint8Array.of(0xfc | (c[i] & 3), 0xf8 | (c[i + 1] & 7), 0xf8 | (c[i + 2] & 7), 0)
       i += 4
-      list(c[at + 3], 13, ext, null)
-      parts.push(...ext)
-      if (fixed.some((x, k) => x !== c[at + k])) reservedChanged = true
+      list(c[at + 3], 13, [], null)
+      parts.push(fixed)
+      if (fixed.subarray(0, 3).some((x, k) => x !== c[at + k])) reservedChanged = true
+      if (c[at + 3]) ctx.drop('H.264 SPS extension (auxiliary pictures)')
     } catch (e) {
       if (!(e instanceof Mp4Error)) throw e
       i = at // malformed optional extension: dropped
@@ -673,7 +707,7 @@ function avcC(c, ctx) {
   }
   if (i < c.length) ctx.drop('bytes after the H.264 configuration')
   if (reservedChanged) ctx.drop('data in reserved header fields')
-  return { content: concat(parts), lenSize }
+  return { content: concat(parts), lenSize, chroma }
 }
 
 function hvcC(c, ctx) {
@@ -956,15 +990,19 @@ function sampleEntry(bytes, entry, handler, qtLayout, ctx) {
   const children = entryKids(bytes, start, entry.end)
   const used = children.length ? children.at(-1).end : start
   if (!allZero(bytes.subarray(used, entry.end))) ctx.drop('bytes after the sample description')
+  let chroma = 1
+  let dolby = false
   for (const c of children) {
     const content = () => bytes.subarray(c.start + c.header, c.end)
     if (DOLBY_VISION.has(c.type)) {
-      throw new Mp4Error('Dolby Vision video would lose its enhancement data; convert it to plain HEVC or H.264 first')
-    }
-    if (c.type === CONFIG_OF[codec] && !config) {
+      dolbyVisionBaseLayer(content(), c.type, codec)
+      dolby = true
+      ctx.drop('Dolby Vision metadata')
+    } else if (c.type === CONFIG_OF[codec] && !config) {
       const parsed = { avcC, hvcC, av1C, vpcC, dOps }[c.type](content(), ctx)
       config = makeBox(c.type, parsed.content)
       lenSize = parsed.lenSize
+      chroma = parsed.chroma ?? 1
       out.push(config)
     } else if (codec === 'mp4a' && (c.type === 'esds' || c.type === 'wave') && !config) {
       config = c.type === 'esds' ? esds(bytes, c, ctx) : wave(bytes, c, ctx)
@@ -986,7 +1024,35 @@ function sampleEntry(bytes, entry, handler, qtLayout, ctx) {
     }
   }
   if (!config) throw new Mp4Error(`the '${show(codec)}' track has no decoder configuration`)
-  return { box: makeBox(codec, concat(out)), lenSize }
+  if (DV_ENTRY[codec] && !dolby) throw new Mp4Error(`a '${codec}' track without its Dolby Vision configuration can't be cleaned in the browser`)
+  if (DV_ENTRY[codec]) ctx.drop('Dolby Vision metadata')
+  return { box: makeBox(DV_ENTRY[codec] ?? codec, concat(out)), lenSize, chroma }
+}
+
+/** Dolby Vision (R3W-02). Profile 8 is one HEVC stream whose base layer is
+ * plain HEVC (bl_signal_compatibility_id 1 = HDR10, 2 = SDR, 4 = HLG); the
+ * Dolby Vision part is dynamic metadata only: this configuration box and
+ * the RPU NAL units (type 62) in the frames. Both are dropped (a 'dvh1' /
+ * 'dvhe' sample entry becomes 'hvc1' / 'hev1'), which leaves a plain HEVC
+ * file that decodes to the same pictures. Every other profile (5: no
+ * standard base layer; 7: an enhancement layer) or a configuration this
+ * cannot read is refused. `c` is the DOVIDecoderConfigurationRecord:
+ * dv_version_major, dv_version_minor, dv_profile (7 bits), dv_level (6),
+ * rpu, el and bl present flags, dv_bl_signal_compatibility_id (4), ... */
+function dolbyVisionBaseLayer(c, type, codec) {
+  const profile = c.length >= 5 ? c[2] >> 1 : null
+  const ok =
+    type !== 'dvwC' &&
+    c.length >= 5 &&
+    c[0] === 1 &&
+    profile === 8 &&
+    (c[3] & 3) === 1 && // no enhancement layer, a base layer
+    DV_BASE_LAYERS.has(c[4] >> 4) &&
+    DV_HEVC.has(codec)
+  if (!ok) {
+    const which = profile === null ? '' : ` (profile ${profile}${profile === 8 ? `.${c[4] >> 4}` : ''})`
+    throw new Mp4Error(`Dolby Vision video${which} would lose its enhancement data; convert it to plain HEVC or H.264 first`)
+  }
 }
 
 // ------------------------------------------------------- video frames ----
@@ -1016,6 +1082,7 @@ function noteUnit(ctx, bytes, s, e, kind, lenSize) {
     const payload = bytes.subarray(s + lenSize + 2, e)
     if (t === 39 || t === 40) noteSei(ctx, payload, 'in-frame metadata')
     else if (t === 38) ctx.drop(fillerBenign(payload) ? 'filler data' : 'in-frame data (filler data with content)', fillerBenign(payload))
+    else if (t === 62) ctx.drop('Dolby Vision metadata (in-frame RPU)')
     else ctx.drop(`in-frame data (HEVC unit type ${t})`)
   } else {
     const t = (bytes[s] >> 3) & 15
@@ -1023,10 +1090,35 @@ function noteUnit(ctx, bytes, s, e, kind, lenSize) {
   }
 }
 
+/** An H.264 SPS or PPS inside a frame (R3W-01), cut at its stop bit as the
+ * avcC copies are. `ps` holds the track's state: `chroma`, the chroma
+ * format of the last SPS (a PPS's length depends on it), and `cuts`, the
+ * kept NAL length of each unit that was cut, by its offset in the file.
+ * The measuring pass (ctx given) parses, in decoding order, and fills
+ * `cuts`; the writing pass only reads it. Returns the kept NAL length. */
+function inFrameParamSet(bytes, i, e, lenSize, ps, ctx) {
+  if (!ctx) return ps.cuts.get(i) ?? e - i - lenSize
+  const nal = bytes.subarray(i + lenSize, e)
+  let t
+  try {
+    t = trimH264ParamSet(nal, (nal[0] & 0x1f) === 7 ? 'sps' : 'pps', ps.chroma)
+  } catch (err) {
+    if (!(err instanceof ParamError)) throw err
+    throw new Mp4Error(`an H.264 parameter set in a frame can't be checked in the browser (${err.message}); ${TOOL}`)
+  }
+  if ((nal[0] & 0x1f) === 7) ps.chroma = t.chromaFormat
+  if (t.cut) {
+    ctx.drop('data after an H.264 parameter set')
+    ps.cuts.set(i, t.nal.length)
+  }
+  return t.nal.length
+}
+
 /** Walk one video sample bytes[a, z); emit(start, end) for each unit that
- * is kept, and with `ctx` record each unit that is not. Returns the kept
- * length. */
-function filterSample(bytes, a, z, kind, lenSize, emit, ctx = null) {
+ * is kept as it is, emit(null, null, bytes) for one that is rewritten, and
+ * with `ctx` record each unit that is not kept. `ps`: see
+ * inFrameParamSet. Returns the kept length. */
+function filterSample(bytes, a, z, kind, lenSize, ps, emit, ctx = null) {
   let kept = 0
   const keep = (s, e) => {
     kept += e - s
@@ -1040,7 +1132,20 @@ function filterSample(bytes, a, z, kind, lenSize, emit, ctx = null) {
       for (let k = 0; k < lenSize; k++) n = n * 256 + bytes[i + k]
       const e = i + lenSize + n
       if (n < (kind === 'hvcC' ? 2 : 1) || e > z) throw new Mp4Error('malformed video frame (NAL length)')
-      if (allowed(bytes[i + lenSize])) keep(i, e)
+      const type = bytes[i + lenSize] & 0x1f
+      if (kind === 'avcC' && (type === 7 || type === 8)) {
+        const len = inFrameParamSet(bytes, i, e, lenSize, ps, ctx)
+        if (len === n) keep(i, e)
+        else {
+          kept += lenSize + len
+          if (emit) {
+            const unit = new Uint8Array(lenSize + len)
+            for (let k = 0, x = len; k < lenSize; k++, x = Math.floor(x / 256)) unit[lenSize - 1 - k] = x & 255
+            unit.set(bytes.subarray(i + lenSize, i + lenSize + len), lenSize)
+            emit(null, null, unit)
+          }
+        }
+      } else if (allowed(bytes[i + lenSize])) keep(i, e)
       else if (ctx) noteUnit(ctx, bytes, i, e, kind, lenSize)
       i = e
     }
@@ -1209,7 +1314,8 @@ function prepareTrack(bytes, trak, handler, qt, mdats, ctx) {
       else ctx.drop(`sample group '${show(c.type)}' box`)
     } else tables.push(tableBox(bytes, c, table.count, ctx))
   }
-  return { trak, handler, kind, lenSize: entry.lenSize, table, header, mediaHeader, mediaInfoHeader, newDinf, tables, newSizes: null }
+  const ps = { chroma: entry.chroma, cuts: new Map() }
+  return { trak, handler, kind, lenSize: entry.lenSize, ps, table, header, mediaHeader, mediaInfoHeader, newDinf, tables, newSizes: null }
 }
 
 function trakBox(t, offsetsBox) {
@@ -1277,7 +1383,7 @@ export function stripMp4(input, { dryRun = false } = {}) {
     const entry = h === 'vide' || h === 'soun' ? path(bytes, c, 'mdia', 'minf', 'stbl', 'stsd') : null
     const codec = entry && entry.end - entry.start >= entry.header + 16 ? fourcc(bytes, entry.start + entry.header + 12) : '?'
     if (h === 'vide') {
-      if (!VIDEO_CODECS.has(codec)) {
+      if (!VIDEO_CODECS.has(codec) && !DV_ENTRY[codec]) {
         throw new Mp4Error(
           `a video track is in '${show(codec)}' format, which the browser can't clean (only H.264, HEVC, AV1 and VP9); ${TOOL}`,
         )
@@ -1320,7 +1426,7 @@ export function stripMp4(input, { dryRun = false } = {}) {
       let len = 0
       for (let k = c.first; k < c.first + c.n; k++) {
         const size = t.table.sizeOf(k)
-        t.newSizes[k] = filterSample(bytes, at, at + size, t.kind, t.lenSize, null, ctx)
+        t.newSizes[k] = filterSample(bytes, at, at + size, t.kind, t.lenSize, t.ps, null, ctx)
         len += t.newSizes[k]
         at += size
       }
@@ -1376,9 +1482,9 @@ export function stripMp4(input, { dryRun = false } = {}) {
     let at = c.a
     for (let k = c.first; k < c.first + c.n; k++) {
       const size = t.table.sizeOf(k)
-      filterSample(bytes, at, at + size, t.kind, t.lenSize, (s, e) => {
-        out.set(bytes.subarray(s, e), pos)
-        pos += e - s
+      filterSample(bytes, at, at + size, t.kind, t.lenSize, t.ps, (s, e, unit = bytes.subarray(s, e)) => {
+        out.set(unit, pos)
+        pos += unit.length
       })
       at += size
     }

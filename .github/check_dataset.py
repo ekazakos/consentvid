@@ -1,6 +1,6 @@
 """Fail if a sample manifest leaks local filesystem paths, names a
 contributor by handle instead of DID, or points at anything but https URLs.
-Used by deploy-pages.yml before and after deploying. Standard library only."""
+Used by the assemble job of deploy-pages.yml. Standard library only."""
 
 import json
 import re
@@ -15,6 +15,10 @@ from urllib.parse import urlsplit
 LOCAL_PATH = re.compile(
     r"""(?i)(^|[^\w.:/-])(~[\w.-]*/|/(users|home|root|tmp|private|var|scratch|project|projappl|flash|mnt|media|volumes|opt|srv|data|content|workspace|run)/|[a-z]:[\\/]|\\\\|file:|\.\.[\\/])"""
 )
+# A home directory written without its leading slash ("Users/bob/clips",
+# a path made relative to /), at the start or after a space, quote or
+# bracket (never inside a URL path).
+RELATIVE_HOME = re.compile(r"""(?:^|[\s"'(])(?:Users|home)/[^/\s]+/""")
 DID = re.compile(r"did:[a-z]+:[A-Za-z0-9._:%-]+")
 # A handle (a domain name) as a whole string or inside a dataset name.
 HANDLE = re.compile(r"(?i)(?<![\w.-])[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,}(?![\w-])")
@@ -40,6 +44,13 @@ HANDLE_IN_TEXT = re.compile(
     r"(?i)(?<![\w.])@[a-z0-9-]+(\.[a-z0-9-]+)+|/profile/(?!did:)[^/\s]+|at://(?!did:)[^/\s]+"
 )
 URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://\S+")
+# A bare Bluesky-hosted handle anywhere ("clips by alice.bsky.social").
+# Other domain handles can't be told from the domains and NSIDs manifests
+# carry (consentvid.org, org.consentvid.video), so only this suffix is
+# matched outside the creator, name and citeAs fields.
+BSKY_HANDLE = re.compile(
+    r"(?i)(?<![\w-])[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.bsky\.social(?![\w-])"
+)
 
 
 def handle_problems(manifest: dict) -> list[str]:
@@ -55,7 +66,7 @@ def handle_problems(manifest: dict) -> list[str]:
             if isinstance(name, str):
                 handles.append(name.lower())
     for s in strings(manifest):
-        if HANDLE_IN_TEXT.search(s):
+        if HANDLE_IN_TEXT.search(s) or BSKY_HANDLE.search(s):
             out.append(f"a handle in {s[:80]!r}")
     cite = manifest.get("citeAs")
     if isinstance(cite, str) and HANDLE.search(URL.sub(" ", cite)):
@@ -73,7 +84,11 @@ def problems(text: str) -> list[str]:
         manifest = json.loads(text)
     except ValueError as e:
         return [f"not JSON: {e}"]
-    out = [f"contains a local path: {s!r}" for s in strings(manifest) if LOCAL_PATH.search(s)]
+    out = [
+        f"contains a local path: {s!r}"
+        for s in strings(manifest)
+        if LOCAL_PATH.search(s) or RELATIVE_HOME.search(s)
+    ]
     if not isinstance(manifest, dict):
         return [*out, "not a JSON object"]
     out += handle_problems(manifest)

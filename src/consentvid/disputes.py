@@ -31,6 +31,21 @@ read, the cached copy is used with a warning naming its age; with no cached
 copy, loading fails (DisputeListError): a dataset builder must not silently
 skip disputes. ``--no-dispute-list`` turns the list off, and says so.
 
+Freshness (R3V-02, R3V-03):
+* A cached copy fetched more than MAX_COPY_AGE (30 days, the longest the
+  terms allow between resyncs) ago is refused (DisputeListError) unless the
+  caller passes ``allow_stale=True`` (CLI ``--allow-stale-dispute-list``).
+* A fetched list whose ``updated`` is older than the cached copy's is a
+  rollback: it is refused and the cached copy is used, with a warning. So
+  is one whose ``updated`` lies more than MAX_FUTURE_SKEW ahead (it would
+  make every later list look like a rollback). The maintainer bumps
+  ``updated`` on every change, removals included.
+* When the URL can't be read, the process remembers that for
+  FAILURE_BACKOFF_S and uses the cached copy without asking again, so
+  bulk ``api.check`` calls don't each wait for the failure.
+* Every DisputeList says whether it is a cached copy (``stale``) and when
+  it was fetched (``fetched_at``; ``age_seconds()``).
+
 Matching needs no network: a clip is listed if its content hash, its video
 or consent URI, or its contributor's DID is.
 """
@@ -46,7 +61,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -63,6 +78,14 @@ SUBJECT_KEYS = ("contentHash", "uri", "did")
 _TOP_KEYS = frozenset({"version", "updated", "entries"})
 # The API reuses a list it loaded this recently (one fetch for many checks).
 MEMO_TTL_S = 300.0
+# After a failed fetch, the cached copy is used without fetching again for
+# this long (per URL, per process).
+FAILURE_BACKOFF_S = 300.0
+# The oldest cached copy used when the URL can't be read (the terms require
+# a resync at least every 30 days), unless allow_stale.
+MAX_COPY_AGE = timedelta(days=30)
+# A fetched list dated further ahead than this is refused.
+MAX_FUTURE_SKEW = timedelta(days=1)
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _B32 = re.compile(r"b[a-z2-7]+")
@@ -110,7 +133,7 @@ class DisputeList:
     version: int
     updated: str
     entries: tuple[Entry, ...]
-    source: str | None = None  # the URL, or 'a local file'
+    source: str | None = None  # the URL, or 'file <absolute path>' (never written to a manifest)
     fetched_at: str | None = None  # when a URL was read (the cached copy's time, if stale)
     stale: bool = False  # the URL could not be read: this is the cached copy
     # (kind, normalised value) -> entry; content hashes keyed by hex digest.
@@ -135,6 +158,28 @@ class DisputeList:
                 return e.reason, "account"
         return None
 
+    def age_seconds(self, now: datetime | None = None) -> int | None:
+        """Seconds since this copy was fetched from its URL (None for a
+        local file)."""
+        fetched = parse_dt(self.fetched_at) if self.fetched_at else None
+        if fetched is None:
+            return None
+        return max(0, int(((now or datetime.now(UTC)) - fetched).total_seconds()))
+
+    def state(self) -> dict:
+        """What output reports about the list applied: where it came from,
+        its own ``updated``, when the copy was fetched, whether it is a
+        cached copy (the URL could not be read) and the copy's age."""
+        return {
+            "applied": True,
+            "source": self.source,
+            "updated": self.updated,
+            "entries": len(self),
+            "fetchedAt": self.fetched_at,
+            "stale": self.stale,
+            "ageSeconds": self.age_seconds(),
+        }
+
     def note(self) -> str:
         """What a manifest says about the list (rai:dataReleaseMaintenancePlan)."""
         where = self.source if self.source and self.source.startswith("https://") else "a local dispute list file"
@@ -143,8 +188,14 @@ class DisputeList:
             "were left out."
         )
         if self.stale:
-            note += f" The list could not be fetched; its copy fetched {self.fetched_at} was used."
+            note += (
+                f" The list could not be fetched; its copy fetched {self.fetched_at} "
+                f"({_age(self.fetched_at)} earlier) was used."
+            )
         return note
+
+
+OFF_STATE = {"applied": False}
 
 
 OFF_NOTE = (
@@ -321,13 +372,42 @@ def _age(fetched_at: str) -> str:
     return f"{seconds // 60} minutes"
 
 
+def check_copy_age(dl: DisputeList, *, allow_stale: bool = False) -> DisputeList:
+    """``dl``, unless it is a cached copy fetched more than MAX_COPY_AGE ago
+    and not ``allow_stale``: then DisputeListError (fail closed)."""
+    age = dl.age_seconds()
+    if dl.stale and not allow_stale and age is not None and age > MAX_COPY_AGE.total_seconds():
+        raise DisputeListError(
+            f"the dispute list could not be fetched from {dl.source}, and the only copy was fetched "
+            f"{dl.fetched_at}, {_age(dl.fetched_at)} ago (more than {MAX_COPY_AGE.days} days). Retry when "
+            "the list can be reached, or pass --allow-stale-dispute-list to use the old copy anyway."
+        )
+    return dl
+
+
+class _Rollback(DisputeListError):
+    """A fetched list older than the cached copy, or dated in the future."""
+
+
+def _check_not_rolled_back(dl: DisputeList, cached: DisputeList | None) -> None:
+    updated = parse_dt(dl.updated)
+    if updated > datetime.now(UTC) + MAX_FUTURE_SKEW:
+        raise _Rollback(f"the list's updated time {dl.updated} is in the future")
+    if cached is not None and updated < parse_dt(cached.updated):
+        raise _Rollback(
+            f"the fetched list (updated {dl.updated}) is older than the cached copy (updated {cached.updated}): "
+            "refused as a rollback"
+        )
+
+
 def _load_url(url: str, on_warning: Callable[[str], None]) -> DisputeList:
+    cached = _read_cache(url)
     try:
         body = _fetch(url)
         dl = parse_dispute_list(body, source=url)
+        _check_not_rolled_back(dl, cached)
     except Exception as e:  # any failure: fall back to the cached copy
         why = f"{type(e).__name__}: {e}"[:300]
-        cached = _read_cache(url)
         if cached is None:
             raise DisputeListError(
                 f"could not get the dispute list from {url} ({why}) and there is no cached copy. "
@@ -352,7 +432,7 @@ def _load_file(path: str) -> DisputeList:
             body = f.read(MAX_BYTES + 1)
     except OSError as e:
         raise DisputeListError(f"cannot read the dispute list file {path}: {e.strerror or e}") from None
-    return parse_dispute_list(body, source="a local file")
+    return parse_dispute_list(body, source=f"file {Path(path).resolve()}")
 
 
 _memo: dict[str, tuple[float, DisputeList]] = {}
@@ -360,14 +440,21 @@ _memo_lock = threading.Lock()
 
 
 def load_dispute_list(
-    source: str | None = None, *, on_warning: Callable[[str], None] | None = None, fresh: bool = False
+    source: str | None = None,
+    *,
+    on_warning: Callable[[str], None] | None = None,
+    fresh: bool = False,
+    allow_stale: bool = False,
 ) -> DisputeList:
     """The dispute list from ``source`` (an https URL or a local file path;
     default: $CONSENTVID_DISPUTE_LIST, else DEFAULT_URL). A URL that can't
-    be read falls back to its cached copy, with a warning; with no cached
-    copy this raises DisputeListError. A list fetched from a URL in this
-    process within MEMO_TTL_S is reused unless ``fresh``; a file is read
-    every time."""
+    be read, or that serves a list older than the cached copy (a rollback),
+    falls back to its cached copy, with a warning; with no cached copy, or
+    one fetched more than MAX_COPY_AGE ago (unless ``allow_stale``), this
+    raises DisputeListError. A list fetched from a URL in this process
+    within MEMO_TTL_S is reused unless ``fresh``; after a failed fetch the
+    cached copy is reused for FAILURE_BACKOFF_S without fetching again
+    (unless ``fresh``). A file is read every time."""
     if on_warning is None:
         from consentvid._core import _warn
 
@@ -377,18 +464,22 @@ def load_dispute_list(
         raise DisputeListError(f"the dispute list must be an https:// URL or a local file, not {src[:80]!r}")
     with _memo_lock:
         hit = _memo.get(src)
-        if hit is not None and not fresh and time.monotonic() - hit[0] <= MEMO_TTL_S:
-            return hit[1]
+    if hit is not None and not fresh:
+        ttl = FAILURE_BACKOFF_S if hit[1].stale else MEMO_TTL_S
+        if time.monotonic() - hit[0] <= ttl:
+            return check_copy_age(hit[1], allow_stale=allow_stale)
     if not _is_url(src):
         return _load_file(src)
     dl = _load_url(src, on_warning)
-    if not dl.stale:
-        with _memo_lock:
-            _memo[src] = (time.monotonic(), dl)
-    return dl
+    # A cached copy is remembered too: until FAILURE_BACKOFF_S has passed,
+    # later calls use it without waiting for the URL to fail again.
+    with _memo_lock:
+        _memo[src] = (time.monotonic(), dl)
+    return check_copy_age(dl, allow_stale=allow_stale)
 
 
 def clear_cache() -> None:
-    """Forget lists loaded in this process (not the cached copies on disk)."""
+    """Forget lists loaded in this process, and failed fetches (not the
+    cached copies on disk)."""
     with _memo_lock:
         _memo.clear()

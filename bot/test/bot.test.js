@@ -84,16 +84,27 @@ test('tag via the record tags field and video inside recordWithMedia also count'
   assert.equal(summary.replied, 1)
 })
 
-test('skips authors labeled bot (and remembers it)', async () => {
+test('authors labeled bot are not queued; a label that appears after queueing is still honoured (and remembered)', async () => {
   const db = makeD1()
   const w = world()
-  const p = postView(ALICE, 'v1', tagged(), { labels: [{ src: ALICE, uri: `at://${ALICE}/app.bsky.actor.profile/self`, val: 'bot' }] })
+  const label = { src: ALICE, uri: `at://${ALICE}/app.bsky.actor.profile/self`, val: 'bot' }
+  const p = postView(ALICE, 'v1', tagged(), { labels: [label] })
   w.state.search = [p]
-  const { summary } = await run(db, w)
-  assert.equal(summary.replied, 0)
+  let { summary } = await run(db, w)
+  assert.equal(summary.queued, 0)
+  assert.equal(w.state.created.length, 0)
+  assert.equal(await new Store(db).getVideo(p.uri), null)
+  // Found without the label, labelled by the time of the reply.
+  const db2 = makeD1()
+  const fresh = postView(ALICE, 'v2', tagged())
+  w.state.search = []
+  w.state.getPosts = [{ ...fresh, author: { ...fresh.author, labels: [label] } }]
+  w.routes['app.bsky.feed.searchPosts'] = () => json(200, { posts: [fresh] })
+  ;({ summary } = await run(db2, w))
+  assert.equal(summary.queued, 1)
   assert.equal(summary.skipped, 1)
   assert.equal(w.state.created.length, 0)
-  assert.equal((await new Store(db).getVideo(p.uri)).status, 'skipped-bot')
+  assert.equal((await new Store(db2).getVideo(fresh.uri)).status, 'skipped-bot')
 })
 
 test('skips videos that already have a ConsentVid consent (bskyPostRef to that post)', async () => {

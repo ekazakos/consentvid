@@ -206,6 +206,41 @@ def _upload_name(path: Path) -> str:
     return f"video{Path(path).suffix.lower()}"
 
 
+# Storage kinds whose bytes `revoke --delete-bytes` can delete (or unpin).
+DELETABLE_KINDS = ("r2", "ipfs", "peertube")
+
+
+def manual_removal(storage_ref: dict) -> str | None:
+    """For a kind this tool can't delete: what removes the bytes (or why
+    nothing needs to). None for DELETABLE_KINDS."""
+    kind, value = storage_ref.get("kind"), storage_ref.get("value", "")
+    if kind in DELETABLE_KINDS:
+        return None
+    if kind == "url":
+        return f"bytes at {value} are self-hosted: this tool can't delete them; delete them yourself"
+    if kind == "pds":
+        return (
+            "the bytes are a blob in your own PDS: it deletes them once no record references "
+            "them any more (deleting this video record does that)"
+        )
+    if kind == "bsky":
+        post = (storage_ref.get("post") or {}).get("uri")
+        return (
+            f"the bytes are your Bluesky post's video: this tool can't delete them; delete the post ({post}) "
+            "on Bluesky to remove them"
+        )
+    if kind == "local":
+        return "nothing to delete: the bytes were never uploaded (local storage); your local file is not touched"
+    return f"this tool can't delete bytes of storage kind {kind!r}: remove them where they are stored"
+
+
+def bytes_stay_public(storage_ref: dict) -> bool:
+    """Can the bytes stay public after the records are deleted, whatever
+    this tool does (a self-hosted URL, a Bluesky post, a kind it doesn't
+    know)? False for DELETABLE_KINDS, a PDS blob and local storage."""
+    return storage_ref.get("kind") not in (*DELETABLE_KINDS, "pds", "local")
+
+
 def delete_bytes(storage_ref: dict, content_hash: str) -> tuple[bool, str]:
     """Remove the bytes behind a storageRef where possible. Returns (deleted,
     a human-readable description of what happened): deleted is False when
@@ -221,17 +256,7 @@ def delete_bytes(storage_ref: dict, content_hash: str) -> tuple[bool, str]:
         return True, _unpin_ipfs(value.removeprefix("ipfs://"), content_hash)
     if kind == "peertube":
         return True, _delete_peertube(value, content_hash)
-    if kind == "url":
-        return False, f"bytes at {value} are self-hosted: delete them yourself"
-    if kind == "pds":
-        return False, (
-            "the bytes are a blob in your own PDS: it deletes them once no record references "
-            "them any more (deleting this video record does that)"
-        )
-    if kind == "bsky":
-        post = (storage_ref.get("post") or {}).get("uri")
-        return False, f"the bytes are your Bluesky post's video: delete the post ({post}) on Bluesky to remove them"
-    return False, "nothing to delete (local)"
+    return False, manual_removal(storage_ref)
 
 
 # ------------------------------------------------------------------- r2 ------

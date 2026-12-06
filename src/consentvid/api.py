@@ -335,6 +335,12 @@ class CheckResult:
     verified: bool
     video_uri: str | None
     consent_uri: str | None
+    # The dispute list applied (R3V-03): True when it is a cached copy
+    # because the list's URL could not be read; and the age in seconds of
+    # the copy used, since it was fetched (None: no list applied, or a
+    # local file).
+    dispute_list_stale: bool = False
+    dispute_list_age_s: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -724,12 +730,14 @@ class Session:
         relay_status: bool = True,
         rollback_check: bool = True,
         dispute_list=None,
+        allow_stale_dispute_list: bool = False,
     ) -> CheckResult:
         """Check one clip the way ``consentvid resync`` checks a dataset entry
         (proof-verified reads of the consent and the video, its bytes'
         binding, expiry, the account's state and signals, the dispute list).
         ``uri``: a video or consent URI, anyone's (no login needed for the
-        reads). ``dispute_list``: see :func:`check`."""
+        reads). ``dispute_list``, ``allow_stale_dispute_list``: see
+        :func:`check`."""
         with self._reporting():
             return check(
                 uri,
@@ -737,6 +745,7 @@ class Session:
                 relay_status=relay_status,
                 rollback_check=rollback_check,
                 dispute_list=dispute_list,
+                allow_stale_dispute_list=allow_stale_dispute_list,
             )
 
     # -- bulk --
@@ -950,6 +959,7 @@ def check(
     relay_status: bool = True,
     rollback_check: bool = True,
     dispute_list=None,
+    allow_stale_dispute_list: bool = False,
 ) -> CheckResult:
     """Module-level :meth:`Session.check`: needs no login. Statuses are
     resync's, for the same reasons (a failed read is UNKNOWN only when the
@@ -957,11 +967,18 @@ def check(
 
     ``dispute_list``: None (default) applies the project's dispute list
     ($CONSENTVID_DISPUTE_LIST, else https://consentvid.org/disputed.json;
-    loaded once per MEMO_TTL_S, the cached copy if it can't be fetched,
-    DisputeListError if there is none); an https URL or a file path applies
+    loaded once per MEMO_TTL_S; if it can't be fetched, the cached copy,
+    and no new fetch for disputes.FAILURE_BACKOFF_S; DisputeListError if
+    there is no copy, or only one fetched more than 30 days ago unless
+    ``allow_stale_dispute_list``); an https URL or a file path applies
     that list; a ``disputes.DisputeList`` (from
     ``consentvid.disputes.load_dispute_list()``) applies it as is; False
-    applies none (a warning says so). A listed clip is "disputed"."""
+    applies none (a warning says so). A listed clip is "disputed"; a clip
+    with the same bytes as a record the list names by URI (in the same
+    repo) is "disputed-bytes". The result's ``dispute_list_stale`` and
+    ``dispute_list_age_s`` say whether a cached copy was used. Bulk
+    callers: load the list once with ``load_dispute_list()`` and pass the
+    DisputeList."""
     from consentvid import resync
     from consentvid.croissant import Clip, build_manifest
 
@@ -980,10 +997,12 @@ def check(
     else:
         raise UsageError(f"not a ConsentVid record: {at.collection}", param_hint="URI")
 
-    def result(status, reason, verified=False):
-        return CheckResult(status, reason, verified, str(video_at) if video_at else None, str(consent_at))
+    dl = _dispute_list(dispute_list, allow_stale_dispute_list)
+    stale = {"dispute_list_stale": dl.stale, "dispute_list_age_s": dl.age_seconds()} if dl is not None else {}
 
-    dl = _dispute_list(dispute_list)
+    def result(status, reason, verified=False):
+        return CheckResult(status, reason, verified, str(video_at) if video_at else None, str(consent_at), **stale)
+
     # Offline first: a clip listed by its URIs or account needs no reads.
     if dl is not None and (hit := dl.match(uris=(str(consent_at), str(video_at) if video_at else None), dids=(at.did,))):
         return result(resync.DISPUTED, f"{hit[0]}: on the ConsentVid dispute list (by {hit[1]})")
@@ -1030,10 +1049,11 @@ def check(
         fetch=fetch_verified,
     )
     resync.apply_dispute_list([item], [res], dl)
-    return CheckResult(res.status, res.reason, res.verified, res.videoUri or str(video_at), res.consentUri)
+    resync.dispute_listed_records([item], [res], dl, fetch=fetch_verified)
+    return CheckResult(res.status, res.reason, res.verified, res.videoUri or str(video_at), res.consentUri, **stale)
 
 
-def _dispute_list(value):
+def _dispute_list(value, allow_stale: bool = False):
     """The dispute list ``check`` applies (see its ``dispute_list``)."""
     from consentvid import disputes
 
@@ -1041,9 +1061,9 @@ def _dispute_list(value):
         _core._warn(disputes.OFF_WARNING)
         return None
     if isinstance(value, disputes.DisputeList):
-        return value
+        return disputes.check_copy_age(value, allow_stale=allow_stale)
     if value is None or isinstance(value, str):
-        return disputes.load_dispute_list(value or None)
+        return disputes.load_dispute_list(value or None, allow_stale=allow_stale)
     raise UsageError("dispute_list must be None, False, a URL or file path, or a DisputeList", param_hint="dispute_list")
 
 

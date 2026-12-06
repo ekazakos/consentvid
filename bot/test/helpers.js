@@ -135,6 +135,23 @@ export function world(over = {}) {
       const posts = known()
       return json(200, { posts: url.searchParams.getAll('uris').map((u) => posts.get(u)).filter(Boolean) })
     },
+    // The thread above a post, as the App View builds it: each post's parent
+    // is the post its record names as parent, up to parentHeight levels.
+    'app.bsky.feed.getPostThread': (url) => {
+      const posts = known()
+      const node = (uri, height) => {
+        const p = posts.get(uri)
+        if (!p) return { $type: 'app.bsky.feed.defs#notFoundPost', uri, notFound: true }
+        const out = { $type: 'app.bsky.feed.defs#threadViewPost', post: p, replies: [] }
+        const parent = p.record?.reply?.parent?.uri
+        if (parent && height > 0) out.parent = node(parent, height - 1)
+        return out
+      }
+      const uri = url.searchParams.get('uri')
+      return posts.has(uri)
+        ? json(200, { thread: node(uri, Number(url.searchParams.get('parentHeight') ?? 80)) })
+        : json(400, { error: 'NotFound', message: 'Post not found' })
+    },
     'app.bsky.actor.getProfile': (url) => json(200, { did: url.searchParams.get('actor'), labels: state.profiles[url.searchParams.get('actor')] || [] }),
     'com.atproto.repo.listRecords': (url) => json(200, { records: state.consents[url.searchParams.get('repo')] || [] }),
     'com.atproto.repo.createRecord': (url, init) => {

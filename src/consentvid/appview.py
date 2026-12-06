@@ -196,6 +196,9 @@ CREATE INDEX IF NOT EXISTS consents_did ON consents(did);
 CREATE INDEX IF NOT EXISTS videos_did ON videos(did);
 CREATE INDEX IF NOT EXISTS videos_content_hash ON videos(content_hash);
 CREATE INDEX IF NOT EXISTS withdrawn_bytes_hash ON withdrawn_bytes(content_hash);
+-- For the retention prune's "nothing left of this account" test.
+CREATE INDEX IF NOT EXISTS video_tombstones_did ON video_tombstones(did);
+CREATE INDEX IF NOT EXISTS consent_tombstones_did ON consent_tombstones(did);
 """
 
 # Columns added after the first release; _migrate adds any that are missing.
@@ -278,7 +281,12 @@ VACUUM_BUSY_TIMEOUT_S = 1.0
 # late events (Jetstream keeps days, not months) and feed `revocations`.
 # After this, only the content hash and the date stay, as a suppression
 # list (the minimum that keeps copies of withdrawn bytes hidden, the
-# withdrawal's own purpose); the rest is deleted. None: keep everything.
+# withdrawal's own purpose); the rest is deleted. That suppression is
+# permanent: no later record, not even the same account's, makes those
+# bytes usable in the index again (R3V-05). Also deleted after it: the
+# account row (DID, status, signals) of an account with nothing left in
+# the index (deleted, or every record withdrawn), and consent rows that
+# have been invalid that long (R3V-C01). None: keep everything.
 TOMBSTONE_RETENTION: timedelta | None = timedelta(days=90)
 # How often a long-running index prunes (it also prunes on every connect).
 PRUNE_EVERY_S = 3600.0
@@ -287,6 +295,8 @@ DISPUTES_EVERY_S = PRUNE_EVERY_S
 DISPUTES_UPDATED_KEY = "dispute_list_updated"  # the applied list's own 'updated'
 DISPUTES_FETCHED_KEY = "dispute_list_fetched_at"  # when that copy was read
 DISPUTES_PROBLEM_KEY = "dispute_list_problem"  # why the last refresh failed ('' if it didn't)
+DISPUTES_SOURCE_KEY = "dispute_list_source"  # where the applied list came from (URL or file)
+DISPUTES_APPLIED_KEY = "dispute_list_applied_at"  # when it was stored in this index
 
 
 def db_path() -> Path:
@@ -360,11 +370,36 @@ def checkpoint(conn) -> None:
         conn.execute(f"PRAGMA busy_timeout = {int(timeout)}")
 
 
+# Consent rows invalid since before the cutoff (?1): they grant nothing,
+# but keep the record and the DID.
+_OLD_INVALID_CONSENTS = (
+    "SELECT uri FROM consents WHERE valid = 0 AND revoked_at IS NULL AND invalid_at IS NOT NULL AND invalid_at < ?1"
+)
+# Account rows with nothing left in the index (no videos, consents,
+# tombstones or queued re-read) and no change since the cutoff (?1): a
+# deleted account, or an active one whose every record was withdrawn. The
+# row of an account that is taken down, suspended or deactivated is kept:
+# it is what keeps the account's records hidden if they are read again
+# while the relay says nothing.
+_EMPTY_ACCOUNTS = (
+    "SELECT a.did FROM accounts a WHERE (a.active = 1 OR a.status = 'deleted') AND "
+    "MAX(COALESCE(a.updated_at, ''), COALESCE(a.signals_at, ''), COALESCE(a.flagged_at, ''), "
+    "COALESCE(a.desync_since, '')) < ?1 "
+    "AND NOT EXISTS (SELECT 1 FROM videos x WHERE x.did = a.did) "
+    "AND NOT EXISTS (SELECT 1 FROM consents x WHERE x.did = a.did) "
+    "AND NOT EXISTS (SELECT 1 FROM video_tombstones x WHERE x.did = a.did) "
+    "AND NOT EXISTS (SELECT 1 FROM consent_tombstones x WHERE x.did = a.did) "
+    "AND NOT EXISTS (SELECT 1 FROM pending_backfill x WHERE x.did = a.did)"
+)
+
+
 def prune_withdrawals(conn, now: datetime | None = None, *, wait: bool = True) -> int:
     """Apply TOMBSTONE_RETENTION: delete tombstones and revoked consent rows
-    older than it, and reduce older withdrawn_bytes rows to the content hash
-    and the earliest withdrawal date (their URI, which names the account,
-    becomes ``hash:<content hash>``). Returns the number of rows changed;
+    older than it, consent rows invalid for longer than it, and then the
+    account rows (DID, status, signals) of accounts with nothing left in
+    the index; reduce older withdrawn_bytes rows to the content hash and the
+    earliest withdrawal date (their URI, which names the account, becomes
+    ``hash:<content hash>``). Returns the number of rows changed;
     commits and checkpoints if any. Writes nothing (takes no write lock)
     when nothing is due; with ``wait=False`` it gives up at once, changing
     nothing, if another connection holds the write lock (the next prune
@@ -376,7 +411,9 @@ def prune_withdrawals(conn, now: datetime | None = None, *, wait: bool = True) -
         "SELECT EXISTS (SELECT 1 FROM consent_tombstones WHERE deleted_at < ?1) "
         "OR EXISTS (SELECT 1 FROM video_tombstones WHERE deleted_at < ?1) "
         "OR EXISTS (SELECT 1 FROM consents WHERE revoked_at IS NOT NULL AND revoked_at < ?1) "
-        "OR EXISTS (SELECT 1 FROM withdrawn_bytes WHERE withdrawn_at < ?1 AND uri NOT LIKE 'hash:%')",
+        f"OR EXISTS ({_OLD_INVALID_CONSENTS}) "
+        "OR EXISTS (SELECT 1 FROM withdrawn_bytes WHERE withdrawn_at < ?1 AND uri NOT LIKE 'hash:%') "
+        f"OR EXISTS ({_EMPTY_ACCOUNTS})",
         (cutoff,),
     ).fetchone()[0]
     if not due:
@@ -401,6 +438,7 @@ def _prune(conn, cutoff: str) -> int:
     changed += conn.execute(
         "DELETE FROM consents WHERE revoked_at IS NOT NULL AND revoked_at < ?", (cutoff,)
     ).rowcount
+    changed += conn.execute(f"DELETE FROM consents WHERE uri IN ({_OLD_INVALID_CONSENTS})", (cutoff,)).rowcount
     old = conn.execute(
         "SELECT content_hash, MIN(withdrawn_at) AS at FROM withdrawn_bytes "
         "WHERE withdrawn_at < ? AND uri NOT LIKE 'hash:%' GROUP BY content_hash",
@@ -416,6 +454,8 @@ def _prune(conn, cutoff: str) -> int:
             "ON CONFLICT(uri) DO UPDATE SET withdrawn_at = MIN(withdrawn_at, excluded.withdrawn_at)",
             ("hash:" + row["content_hash"], row["content_hash"], row["at"]),
         )
+    # Last: the steps above may have removed an account's last traces.
+    changed += conn.execute(f"DELETE FROM accounts WHERE did IN ({_EMPTY_ACCOUNTS})", (cutoff,)).rowcount
     if changed:
         conn.commit()
         checkpoint(conn)
@@ -1899,18 +1939,32 @@ def _dispute_keys(dl) -> list[tuple[str, str]]:
     return out
 
 
-def apply_dispute_list(conn, dl) -> None:
+def apply_dispute_list(conn, dl, *, source: str | None = None, allow_older: bool = False) -> None:
     """Replace the stored dispute list with ``dl`` (a disputes.DisputeList),
     in one transaction: queries see the old list or the new one, never a
-    mix."""
+    mix. ``source`` (default ``dl.source``): where it came from, shown by
+    ``stats`` with its fetch time and its own ``updated``. A list from the
+    same source as the stored one but older than it is refused
+    (DisputeListError) unless ``allow_older`` (R3V-04)."""
+    from consentvid.disputes import DisputeListError
+
+    source = source or dl.source or "unknown"
     if conn.in_transaction:
         conn.commit()
     conn.execute("BEGIN IMMEDIATE")
     try:
+        had_source, had_updated = _meta(conn, DISPUTES_SOURCE_KEY), parse_dt(_meta(conn, DISPUTES_UPDATED_KEY))
+        if not allow_older and had_source == source and had_updated and parse_dt(dl.updated) < had_updated:
+            raise DisputeListError(
+                f"the dispute list from {source} (updated {dl.updated}) is older than the one this index "
+                f"already applied from there (updated {format_dt(had_updated)}): not applied"
+            )
         conn.execute("DELETE FROM disputed")
         conn.executemany("INSERT INTO disputed (key, reason) VALUES (?, ?)", _dispute_keys(dl))
         _set_meta(conn, DISPUTES_UPDATED_KEY, dl.updated)
         _set_meta(conn, DISPUTES_FETCHED_KEY, dl.fetched_at or now_iso())
+        _set_meta(conn, DISPUTES_SOURCE_KEY, source)
+        _set_meta(conn, DISPUTES_APPLIED_KEY, now_iso())
         problem = f"the list could not be fetched; using the cached copy from {dl.fetched_at}" if dl.stale else ""
         _set_meta(conn, DISPUTES_PROBLEM_KEY, problem)
         conn.commit()
@@ -1928,8 +1982,10 @@ def note_dispute_problem(conn, problem: str) -> None:
 
 def dispute_list_state(conn) -> dict:
     return {
+        "dispute_list_source": _meta(conn, DISPUTES_SOURCE_KEY),
         "dispute_list_updated": _meta(conn, DISPUTES_UPDATED_KEY),
         "dispute_list_fetched_at": _meta(conn, DISPUTES_FETCHED_KEY),
+        "dispute_list_applied_at": _meta(conn, DISPUTES_APPLIED_KEY),
         "dispute_list_entries": conn.execute("SELECT COUNT(*) FROM disputed").fetchone()[0],
         "dispute_list_problem": _meta(conn, DISPUTES_PROBLEM_KEY) or None,
     }
@@ -1942,14 +1998,16 @@ async def refresh_disputes(conn, load: Callable[[], object], on_event=None) -> b
     ``stats``. True if a list was applied."""
     try:
         dl = await asyncio.to_thread(load)
-    except Exception as e:  # noqa: BLE001 — never stop the index for this
+        apply_dispute_list(conn, dl)
+    except Exception as e:  # noqa: BLE001 — never stop the index for this (an older list is refused too)
+        if conn.in_transaction:
+            conn.rollback()
         problem = f"dispute list unavailable: {type(e).__name__}: {e}"[:500]
         _log.warning("%s", problem)
         note_dispute_problem(conn, problem)
         if on_event:
             on_event("disputes", problem)
         return False
-    apply_dispute_list(conn, dl)
     if on_event:
         stale = " (cached copy: the list could not be fetched)" if getattr(dl, "stale", False) else ""
         on_event("disputes", f"dispute list applied: {len(dl)} entries, updated {dl.updated}{stale}")
@@ -1988,6 +2046,7 @@ def query_consents(
     include_expired=False,
     include_labeled=False,
     include_disputed=False,
+    disputes=None,
     limit: int | None = 50,
 ) -> list[sqlite3.Row]:
     """Consents granting ALL requested purposes/model classes/modalities, joined
@@ -1996,7 +2055,11 @@ def query_consents(
     Only sidecar consents are ever stored as valid (validate_in_repo checks
     the record key), so there is at most one per video. Consents on the
     stored dispute list (by content hash, consent or video URI, or DID) are
-    left out, even with ``include_revoked``, unless ``include_disputed``."""
+    left out, even with ``include_revoked``, unless ``include_disputed``;
+    so are consents of the same bytes as a video the list names by URI or
+    by its account, or whose consent it names by URI (R3V-01).
+    ``disputes``: a disputes.DisputeList to apply to this query only,
+    instead of the stored one (nothing is stored)."""
     where, args = [], []
     for col, wanted in (("purposes", purposes), ("model_classes", model_classes), ("modalities", modalities)):
         if wanted:
@@ -2049,11 +2112,25 @@ def query_consents(
         )
         args.extend(SENSITIVE_SELF_LABELS)
     if not include_disputed:
+        table = _one_off_disputes(conn, disputes) if disputes is not None else "main.disputed"
         # v.content_hash is 'sha256-<hex>' (both record versions' views).
         where.append(
-            "NOT EXISTS (SELECT 1 FROM disputed d WHERE d.key IN "
+            f"NOT EXISTS (SELECT 1 FROM {table} d WHERE d.key IN "
             "('uri:' || c.uri, 'uri:' || c.video_uri, 'did:' || c.did, "
             "'hash:' || substr(v.content_hash, 8)))"
+        )
+        # The same bytes under any other record (R3V-01): the content hash
+        # of every video the list names by URI or account, or whose consent
+        # it names by URI. (A listed video that was deleted withdrew its
+        # bytes already: withdrawn_bytes.)
+        where.append(
+            "(v.content_hash IS NULL OR v.content_hash NOT IN ("
+            f"SELECT o.content_hash FROM {table} d JOIN videos o ON o.uri = substr(d.key, 5) "
+            "WHERE substr(d.key, 1, 4) = 'uri:' AND o.content_hash IS NOT NULL "
+            f"UNION SELECT o.content_hash FROM {table} d JOIN videos o ON o.did = substr(d.key, 5) "
+            "WHERE substr(d.key, 1, 4) = 'did:' AND o.content_hash IS NOT NULL "
+            f"UNION SELECT o.content_hash FROM {table} d JOIN consents k ON k.uri = substr(d.key, 5) "
+            "JOIN videos o ON o.uri = k.video_uri WHERE substr(d.key, 1, 4) = 'uri:' AND o.content_hash IS NOT NULL))"
         )
     if not include_expired:
         where.append("(c.expires_at IS NULL OR c.expires_at > ?)")
@@ -2068,6 +2145,18 @@ def query_consents(
     if limit:
         args.append(limit)
     return conn.execute(sql, args).fetchall()
+
+
+def _one_off_disputes(conn, dl) -> str:
+    """Put ``dl`` in a per-connection temporary table for one query (the
+    stored list is not touched); returns the table's name."""
+    started = conn.in_transaction
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS disputed_once (key TEXT PRIMARY KEY, reason TEXT NOT NULL)")
+    conn.execute("DELETE FROM temp.disputed_once")
+    conn.executemany("INSERT INTO temp.disputed_once (key, reason) VALUES (?, ?)", _dispute_keys(dl))
+    if not started:
+        conn.commit()
+    return "temp.disputed_once"
 
 
 def revocations(conn, since: str | None = None) -> list[sqlite3.Row]:

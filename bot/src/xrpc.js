@@ -43,8 +43,12 @@ export const MAX_BODY_BYTES = 1 << 20
 // A DID document (plc.directory or an author's did:web host). Real ones are
 // 1-3 KB.
 export const DID_DOC_BYTES = 16 << 10
+// One App View answer (a page of posts or notifications, getPosts, a thread).
+// These hold records that strangers wrote, so they get a cap of their own; a
+// page over it is asked for again in smaller pages (bot.js).
+export const APPVIEW_BYTES = 256 << 10
 const MIN_PAUSE_MS = 60_000
-const MAX_PAUSE_MS = 3_600_000
+export const MAX_PAUSE_MS = 3_600_000
 
 // When a 429 says to come back: RateLimit-Reset (epoch seconds, what the reference
 // PDS sends; small values are read as seconds from now), else Retry-After
@@ -59,16 +63,17 @@ export function rateLimitReset(headers, now) {
 }
 
 // The body as text, refusing anything over `max` bytes (declared or streamed).
-export async function readBody(res, max = MAX_BODY_BYTES) {
+// Nothing is decoded until the whole body is in, so a refused body costs no
+// decoding. `meter`, if given, is told the size of a body that was accepted.
+export async function readBody(res, max = MAX_BODY_BYTES, meter) {
   if (Number(res.headers.get('content-length')) > max) {
     res.body?.cancel().catch(() => {})
     throw new TooLarge()
   }
   if (!res.body) return ''
   const reader = res.body.getReader()
-  const dec = new TextDecoder()
+  const chunks = []
   let size = 0
-  let text = ''
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break
@@ -77,14 +82,28 @@ export async function readBody(res, max = MAX_BODY_BYTES) {
       reader.cancel().catch(() => {})
       throw new TooLarge()
     }
-    text += dec.decode(value, { stream: true })
+    chunks.push(value)
   }
-  return text + dec.decode()
+  meter?.(size)
+  const all = new Uint8Array(size)
+  let at = 0
+  for (const c of chunks) {
+    all.set(c, at)
+    at += c.byteLength
+  }
+  return new TextDecoder().decode(all)
 }
 
 export class TooLarge extends BotError {
   constructor() {
     super('response too large')
+  }
+}
+
+// The run has parsed as many App View bytes as it may (BotAgent's `budget`).
+export class BudgetSpent extends BotError {
+  constructor() {
+    super('App View read budget spent')
   }
 }
 
@@ -104,7 +123,7 @@ export async function xrpc(
   fetchFn,
   base,
   nsid,
-  { params, body, post = false, token, proxy, now = Date.now(), foreign = false, maxBytes = MAX_BODY_BYTES } = {},
+  { params, body, post = false, token, proxy, now = Date.now(), foreign = false, maxBytes = MAX_BODY_BYTES, meter } = {},
 ) {
   const url = new URL(`/xrpc/${nsid}`, base)
   for (const [k, v] of Object.entries(params || {})) {
@@ -142,8 +161,7 @@ export async function xrpc(
     }
     throw new XrpcError(nsid, res.status, data, { foreign })
   }
-  const data = parseJson(await readBody(res, maxBytes))
-  return data
+  return parseJson(await readBody(res, maxBytes, meter))
 }
 
 // A public DNS name: at least two labels, a TLD that starts with a letter (so
@@ -211,8 +229,11 @@ const label = (column, did, pds) => `${column}:${did}|${pds}`
 // Authenticated calls as the bot. Keeps the session in D1 so the bot logs in
 // rarely: access token -> refreshSession -> (at most every 10 min) createSession.
 // The tokens are sealed (AES-GCM, SESSION_KEY) before they reach D1.
+// `bytes` counts the App View bytes parsed in this run; a call that could take
+// it past `budget` is refused unsent (BudgetSpent), which bounds the CPU a run
+// spends on parsing.
 export class BotAgent {
-  constructor({ env, entryway, sealer, store, fetchFn, now }) {
+  constructor({ env, entryway, sealer, store, fetchFn, now, budget = Infinity }) {
     this.env = env
     this.entryway = entryway
     this.sealer = sealer
@@ -220,6 +241,8 @@ export class BotAgent {
     this.fetch = fetchFn
     this.now = now
     this.session = null
+    this.bytes = 0
+    this.budget = budget
   }
 
   get did() {
@@ -307,7 +330,10 @@ export class BotAgent {
   }
 
   // One authenticated call; on an expired/invalid token refresh once and retry.
-  async call(nsid, { params, body, appview = false } = {}) {
+  // App View answers are capped at `maxBytes` (APPVIEW_BYTES unless smaller).
+  async call(nsid, { params, body, appview = false, maxBytes = APPVIEW_BYTES } = {}) {
+    const cap = appview ? Math.min(maxBytes, APPVIEW_BYTES) : MAX_BODY_BYTES
+    if (appview && this.bytes + cap > this.budget) throw new BudgetSpent()
     await this.ensure()
     const opts = () => ({
       params,
@@ -315,6 +341,8 @@ export class BotAgent {
       token: this.session.access_jwt,
       proxy: appview ? APPVIEW_PROXY : undefined,
       now: this.now,
+      maxBytes: cap,
+      meter: appview ? (n) => (this.bytes += n) : undefined,
     })
     try {
       return await xrpc(this.fetch, this.session.pds, nsid, opts())

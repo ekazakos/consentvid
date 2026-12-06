@@ -91,6 +91,13 @@ whose content hash, video or consent URI, or contributor DID is listed
 DISPUTED (dropped), whatever else it is. Entries the manifest itself names
 as listed are not read at all; the verified video URI is matched too. The
 match is offline. A DISPUTED entry withdraws its bytes (dispute_shared_bytes).
+A clip listed by record address withdraws its bytes too when it is not in
+the manifest (R3V-01): each listed video or consent URI in the repo of an
+entry that is still valid is read with proofs, and an entry with the same
+sha256 becomes DISPUTED_BYTES (dispute_listed_records). If such a read
+fails, that account's valid entries become UNKNOWN. A listed record that
+no longer exists names no bytes; the maintainer lists the content hash
+too, so that copies stay out.
 
 Expiry is judged against the local clock when resync runs: a clip that
 expires later, during training, is not caught by this run.
@@ -1221,6 +1228,83 @@ def apply_dispute_list(items: list[Item], results: list[Result], disputes) -> No
             res.status, res.reason, res.verified, res._verified = DISPUTED, why, False, None
 
 
+def _listed_bytes(at, fetch) -> str | None:
+    """The sha-256 hex digest of the bytes a listed video or consent record
+    (``at``) names, read with proofs; for a consent, of the video it names.
+    None when the record (or its video) is not there or is malformed.
+    Raises on a failed read."""
+    from consentvid.disputes import hash_hex
+
+    rec = fetch(at)
+    if not rec.present:
+        return None
+    if at.collection in CONSENT_NSIDS:
+        try:
+            video_uri = consent_view(at.collection, rec.value).get("videoUri")
+            at = parse_at_uri(video_uri, VIDEO_FOR_CONSENT[at.collection])
+        except (ValueError, TypeError, AttributeError, KeyError):
+            return None
+        rec = fetch(at)
+        if not rec.present:
+            return None
+    try:
+        return hash_hex(video_view(at.collection, rec.value, at.did).get("contentHash"))
+    except (ValueError, TypeError, AttributeError, KeyError):
+        return None
+
+
+def dispute_listed_records(items: list[Item], results: list[Result], disputes, *, fetch=None) -> None:
+    """In place (R3V-01): the dispute list can name a clip by its video or
+    consent URI, which matches that one record only; another record of the
+    same bytes (a second registration, or the other record version) must
+    not stay usable. So every listed URI in the repo of an entry that is
+    still VALID or UNKNOWN is read with proofs (``fetch``, default
+    verify.fetch_verified), and those entries whose sha256 equals the bytes
+    a listed record names become DISPUTED_BYTES. A failed read makes that
+    account's VALID entries UNKNOWN (fail closed: the bytes could not be
+    compared). Listed records in other repos are not read."""
+    if disputes is None:
+        return
+    from consentvid import identity
+
+    fetch = fetch or fetch_verified
+    live = [(it, r) for it, r in zip(items, results, strict=True) if r.status in (VALID, UNKNOWN)]
+    dids = {d for it, _ in live if (d := _item_did(it))}
+    if not dids:
+        return
+    listed: dict[str, tuple[str, str]] = {}  # sha256 hex -> (listed URI, reason)
+    failed: dict[str, str] = {}  # did -> why
+    for e in disputes.entries:
+        if e.kind != "uri":
+            continue
+        try:
+            at = parse_at_uri(e.value)
+        except ValueError:
+            continue
+        if at.did not in dids or at.did in failed:
+            continue
+        try:
+            with identity.time_budget(identity.CLIP_BUDGET_S, at.did):
+                identity.check_budget(f"read of disputed record {e.value}")
+                digest = _listed_bytes(at, fetch)
+        except Exception as ex:  # noqa: BLE001 — any failure: the bytes could not be compared
+            failed[at.did] = (
+                f"could not read {e.value}, which is on the ConsentVid dispute list, to compare its bytes "
+                f"({type(ex).__name__}: {ex})"
+            )[:500]
+            continue
+        if digest:
+            listed.setdefault(digest, (e.value, e.reason))
+    for item, res in live:
+        sha = item.sha256.lower() if isinstance(item.sha256, str) else None
+        if sha and sha in listed:
+            uri, reason = listed[sha]
+            why = f"{reason}: the same bytes (sha256 {sha[:12]}…) as {uri}, which is on the ConsentVid dispute list"
+            res.status, res.reason, res.verified, res._verified = DISPUTED_BYTES, why, False, None
+        elif res.status == VALID and (why := failed.get(_item_did(item))):
+            res.status, res.reason, res.verified, res._verified = UNKNOWN, why, False, None
+
+
 def dispute_shared_bytes(items: list[Item], results: list[Result]) -> None:
     """Revocation is per record, but consent is about the bytes. So, in
     place: when one sha256 is listed under more than one account, or any
@@ -1311,7 +1395,9 @@ def check_all(items: list[Item], *, workers: int = 8, disputes=None, **kw) -> li
     """Check every item (see check; ``kw`` goes to it), with caches reset
     first (reset_caches), then mark entries on the dispute list
     (``disputes``, a disputes.DisputeList; None: no list) DISPUTED and drop
-    entries whose bytes are disputed (dispute_shared_bytes). An entry the
+    entries whose bytes are disputed (dispute_listed_records: the same
+    bytes as a record the list names by URI; dispute_shared_bytes: the
+    same bytes as a dropped entry of this manifest). An entry the
     list names by what the manifest says is not read at all. A free worker
     takes a clip of the account with the fewest clips in flight
     (_fair_map), and each account's read-time allowance grows with its
@@ -1340,6 +1426,7 @@ def check_all(items: list[Item], *, workers: int = 8, disputes=None, **kw) -> li
         for it, why in zip(items, listed, strict=True)
     ]
     apply_dispute_list(items, results, disputes)
+    dispute_listed_records(items, results, disputes, fetch=kw.get("fetch"))
     dispute_shared_bytes(items, results)
     return results
 

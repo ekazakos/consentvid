@@ -234,11 +234,12 @@ export class Store {
 
   // Housekeeping, once a day:
   // - rows with no reply go 30 days after their last update. A row whose
-  //   reply may be out (a record key or reply URI is set) is never deleted, so
-  //   that video can never get a second reply;
-  // - after 90 days those rows, and answered ones, keep only the video URI,
-  //   status, attempts and date (plus, when the reply is not confirmed, the
-  //   bot's own record key, which marks the row as kept);
+  //   reply may be out (a record key or reply URI is set) is not deleted, so
+  //   that video can never get a second reply, until the bot has looked the
+  //   key up in its own repo and found no reply there (settleStmts);
+  // - after 90 days answered rows (and any whose reply is still unconfirmed)
+  //   keep only the video URI, status, attempts and date (plus, when the reply
+  //   is not confirmed, the bot's own record key, which marks the row as kept);
   // - daily counters live at most 3 days: today's, yesterday's and the day
   //   before's are kept, so a day's row goes at the start of its 3rd day after.
   pruneStmts(now) {
@@ -258,6 +259,41 @@ export class Store {
       ),
       this.#stmt('DELETE FROM author_day WHERE day < ?', day2),
       this.#stmt("DELETE FROM state WHERE key >= 'day:' AND key < ?", `day:${day2}`),
+    ]
+  }
+
+  // Final rows whose reply may be out but was never confirmed, last tried
+  // before `before`, oldest first. Run rarely: no index covers them.
+  async unsettled(before, limit) {
+    return this.#all(
+      `SELECT video_uri, reply_rkey FROM videos
+       WHERE reply_rkey IS NOT NULL AND reply_uri IS NULL
+         AND status NOT IN ('queued', 'failed', 'posting', 'done') AND updated_at < ?
+       ORDER BY updated_at LIMIT ?`,
+      before,
+      limit,
+    )
+  }
+
+  // The outcome of looking up an unconfirmed reply. Found (`replyUri`): the
+  // row is answered. Not found: the key is cleared, so the row is deleted 30
+  // days after its last attempt, and at once when that is before
+  // `deleteBefore`. The date is left as it is: it is the last attempt's.
+  settleStmts(videoUri, rkey, replyUri, deleteBefore) {
+    const final = "status NOT IN ('queued', 'failed', 'posting', 'done')"
+    if (replyUri) {
+      return [
+        this.#stmt(
+          `UPDATE videos SET status = 'done', reply_uri = ?, last_error = NULL WHERE video_uri = ? AND reply_rkey = ? AND ${final}`,
+          replyUri,
+          videoUri,
+          rkey,
+        ),
+      ]
+    }
+    return [
+      this.#stmt(`DELETE FROM videos WHERE video_uri = ? AND reply_rkey = ? AND ${final} AND updated_at < ?`, videoUri, rkey, deleteBefore),
+      this.#stmt(`UPDATE videos SET reply_rkey = NULL WHERE video_uri = ? AND reply_rkey = ? AND ${final}`, videoUri, rkey),
     ]
   }
 

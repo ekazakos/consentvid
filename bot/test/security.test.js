@@ -413,15 +413,16 @@ test('B-08: a flood of newer mentions does not hide an older one; the catch-up g
   w.state.notifications = [legit] // for getPosts
   await run(db, w)
   const s = new Store(db)
-  assert.equal(await s.getState('notif_cursor'), '50', 'stopped at the page cap, keeps its place')
+  assert.equal(await s.getState('notif_cursor'), '20', 'stopped at the page cap (2 pages of 10), keeps its place')
   // A new mention arrives during the catch-up; it is read once the catch-up is done.
   const late = mention(ALICE, 'late', { text: '@bot', embed: videoEmbed(), createdAt: 'x' }, '2026-11-08T10:06:00.000Z')
   w.state.notifications = [legit, late]
-  await run(db, w, { now: NOW + MIN })
+  for (let i = 1; i <= 3; i++) await run(db, w, { now: NOW + i * MIN })
   assert.equal(repliesTo(w, legit.uri), 1)
+  assert.equal(repliesTo(w, late.uri), 0, 'not read during the catch-up')
   assert.equal(await s.getState('notif_seen'), '2026-11-08T10:04:59.900Z')
   all = [late, ...flood, legit]
-  await run(db, w, { now: NOW + 2 * MIN })
+  await run(db, w, { now: NOW + 4 * MIN })
   assert.equal(repliesTo(w, late.uri), 1)
 })
 
@@ -512,7 +513,7 @@ test('B-11: the bot never replies inside a stranger’s thread', async () => {
   const ownReply = postView(ALICE, 'own', tagged({ reply: { root: { uri: ownTop.uri, cid: ownTop.cid }, parent: { uri: ownTop.uri, cid: ownTop.cid } } }))
   w.state.search = [...inThread, ownReply]
   w.state.notifications = [m]
-  w.state.getPosts = [ownVideo]
+  w.state.getPosts = [ownVideo, ownTop]
   for (let i = 0; i < 3; i++) await run(db, w, { now: NOW + i * MIN })
   assert.equal(w.state.created.filter((c) => c.record.reply.root.uri === victim.uri).length, 0)
   assert.equal((await new Store(db).getVideo(ownVideo.uri)).status, 'skipped-thread')

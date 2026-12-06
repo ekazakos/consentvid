@@ -23,8 +23,9 @@ PAUSED = "false"
 BOT_ENTRYWAY = "https://bsky.social"
 APP_URL = "https://consentvid.org/app/"
 # The Workers Free plan allows 50 subrequests per run, and D1 queries count as
-# well as fetches. A run spends about 11 on its own work and at most 7 per reply,
-# so 4 replies fit (the bot also stops early on its own when the budget runs low).
+# well as fetches. A run spends about 11 on its own work and usually 6 (at most
+# 9, when a reply's thread must be checked) per reply, so 4 replies fit in the
+# usual case; the bot stops early on its own when the budget runs low.
 MAX_PER_RUN = "4"
 MAX_PER_DAY = "300"
 MAX_PER_AUTHOR_PER_DAY = "5"

@@ -48,7 +48,7 @@
         kept in your own account, stating how they may be used. Withdraw here at any time. Deleting a Bluesky post also takes its video
         out of datasets that re-check, but your consent and video records stay public until you withdraw here.</p>
       <p class="lede-2">Withdrawing stops new use. It does not reach models already trained, and existing copies are not
-        deleted automatically: the terms require dataset users to delete withdrawn clips when they next run resync.</p>
+        deleted automatically: the terms require dataset users to re-check at least every 30 days, stop using withdrawn clips at once, and delete them within 30 days.</p>
     </div>
 
     <ol class="rail" aria-label="Steps on this page">
@@ -116,9 +116,10 @@
           public: anyone can download it from your server, and datasets link to it. Up to 300 MB each; some servers
           accept less. For MP4 and MOV files (H.264, HEVC, AV1 or VP9 video; AAC, MP3 or Opus sound), your browser rebuilds the file
           before upload, without re-encoding: location, device, owner and time metadata and other tracks are removed, and so
-          are the metadata units inside H.264, HEVC and AV1 frames; VP9 frames and the sound data are kept as they are,
-          and what the picture and sound show stays. Other files are refused unless you choose to
-          upload one unchanged. Withdrawing deletes the records,
+          are the metadata units inside H.264, HEVC and AV1 frames; iPhone HDR video (Dolby Vision profile 8) keeps its standard
+          HDR picture and loses only its Dolby Vision metadata; VP9 frames and the sound data are kept as they are,
+          and what the picture and sound show stays. Other files, including other Dolby Vision profiles, are refused unless
+          you choose to upload one unchanged. Withdrawing deletes the records,
           after which your server can delete the file.</p>
         <label id="drop" class="drop">
           <input id="file" type="file" accept="video/*" multiple class="sr-only">

@@ -1667,12 +1667,25 @@ def _esds_findings(body: bytes, at: str) -> list[str]:
         tag, sa, sb = _descriptor(body, da + 13, db)
         if tag != 5 or sb != db or sb - sa > _MAX_AUDIO_CONFIG:
             return unusual
+        if body[da] in (0x40, 0x66, 0x67, 0x68) and _aac_config_findings(body[sa:sb]):  # MPEG-4 / MPEG-2 AAC
+            return unusual
     if db >= b:
         return unusual
     tag, la, lb = _descriptor(body, db, b)
     if tag != 6 or lb != b or lb - la != 1 or body[la] != 2:
         return unusual
     return []
+
+
+def _aac_config_findings(asc: bytes) -> list[str]:
+    """An AudioSpecificConfig must end at its last field: only zero bits may
+    follow (R3C-01)."""
+    from consentvid.paramsets import ParamError, aac_config_tail
+
+    try:
+        return ["bytes after the AAC configuration"] if aac_config_tail(asc) else []
+    except ParamError as e:
+        return [f"an AAC configuration this check can't parse ({e})"]
 
 
 def _wave_findings(entry: bytes, body: bytes, at: str) -> list[str]:
@@ -1750,6 +1763,7 @@ def _annexb_findings(codec: str, path: Path, fmt: str, workdir: Path) -> list[st
 def _nal_findings(data, codec: str, types: set[int] | None = None) -> list[str]:
     rules = _NAL_RULES[codec]
     found: list[str] = []
+    chroma = 1  # chroma_format_idc of the last SPS, for the PPS after it
     i = data.find(b"\0\0\1")
     if i < 0 or any(data[:i]):
         return ["data outside the video's NAL units"]
@@ -1763,6 +1777,10 @@ def _nal_findings(data, codec: str, types: set[int] | None = None) -> list[str]:
         if end - start < rules["header"]:
             continue
         kind = rules["type_of"](data[start : start + 1])
+        if codec == "h264" and kind in (7, 8):
+            ps_found, chroma = _h264_param_set_findings(bytes(data[start:end]), chroma)
+            found += ps_found
+            continue
         if kind in rules["kept"]:
             continue
         nal = bytes(data[start:end])
@@ -1776,6 +1794,21 @@ def _nal_findings(data, codec: str, types: set[int] | None = None) -> list[str]:
         if len(found) > 20:
             break
     return list(dict.fromkeys(found))
+
+
+def _h264_param_set_findings(nal: bytes, chroma: int) -> tuple[list[str], int]:
+    """An H.264 SPS or PPS must end in the byte holding its rbsp_stop_one_bit
+    (trailing zero bytes were already dropped): bytes after it are read by no
+    decoder and not by ffmpeg's trace either (R3C-01). Returns the findings
+    and the chroma format for the next PPS (an SPS's own, else ``chroma``)."""
+    from consentvid.paramsets import ParamError, trim_h264_param_set
+
+    name = "SPS" if nal[0] & 0x1F == 7 else "PPS"
+    try:
+        _, cut, chroma = trim_h264_param_set(nal, chroma)
+    except ParamError:
+        return [f"an h264 {name} that this check can't parse"], chroma
+    return ([f"{cut} byte(s) after the stop bit of an h264 {name}"] if cut else []), chroma
 
 
 def _sei_findings(nal: bytes, header: int, codec: str, types: set[int] | None = None) -> list[str]:
@@ -1841,9 +1874,12 @@ _TRACE_ERROR = re.compile(r"\b(?:error|failed|invalid)\b", re.IGNORECASE)
 def _cbs_trace_findings(codec: str, path: Path, fmt: str, workdir: Path, types: set[int]) -> list[str]:
     """ffmpeg's own bitstream parser (CBS, through the trace_headers
     bitstream filter) reads the parameter sets and every SEI message: each
-    must parse to its last bit, with nothing left over (an allowed type
-    padded with bytes shows as reserved_payload_extension_data, an unknown
-    one as payload_byte[i]), and no parameter set may carry extension data.
+    SEI message must parse to its last bit, with nothing left over (an
+    allowed type padded with bytes shows as reserved_payload_extension_data,
+    an unknown one as payload_byte[i]), and no parameter set may carry
+    extension data. The trace stops at a parameter set's trailing bits and
+    does not show bytes after them: _nal_findings cuts each H.264 SPS/PPS at
+    its stop bit itself (R3C-01). HEVC parameter sets are not cut.
     A parse error stops ffmpeg (-xerror). The payload types ffmpeg read must
     be the ones _sei_findings read, so a change in the trace format fails
     closed (R2C-01)."""
@@ -2666,17 +2702,21 @@ class RevokeOutcome:
     (None when only a consent was withdrawn), other video records of the
     same bytes deleted with it, and the bytes' fate: ``bytes_deleted`` only
     when the storage service confirmed the deletion, ``bytes_deletion_expected``
-    when it was left to a server and can't be confirmed (a PDS blob)."""
+    when it was left to a server and can't be confirmed (a PDS blob).
+    ``bytes_left_public``: deleting the bytes was asked for, but this tool
+    can't delete them and they stay public (a self-hosted URL, a Bluesky
+    post); ``bytes_note`` says what to do (R3C-02)."""
 
-    __slots__ = ("also_deleted", "bytes_deleted", "bytes_deletion_expected", "bytes_note", "video_deleted",
-                 "withdrawn")
+    __slots__ = ("also_deleted", "bytes_deleted", "bytes_deletion_expected", "bytes_left_public", "bytes_note",
+                 "video_deleted", "withdrawn")
 
     def __init__(self, withdrawn, video_deleted=None, bytes_deleted=False, bytes_note=None, also_deleted=(),
-                 bytes_deletion_expected=False):
+                 bytes_deletion_expected=False, bytes_left_public=False):
         self.withdrawn, self.video_deleted = withdrawn, video_deleted
         self.bytes_deleted, self.bytes_note = bytes_deleted, bytes_note
         self.also_deleted = list(also_deleted)
         self.bytes_deletion_expected = bytes_deletion_expected
+        self.bytes_left_public = bytes_left_public
 
 
 def _consent_video(client: Client, did: str, at) -> tuple[str, str, str] | None:
@@ -2840,6 +2880,11 @@ def _revoke(
         if other:
             outcome.bytes_note = f"not deleting the bytes: another of your videos uses them ({other})"
             _warn(outcome.bytes_note)
+        elif ref.get("kind") not in storage.DELETABLE_KINDS:
+            # Nothing this tool can delete (R3C-02): say what to do instead.
+            outcome.bytes_note = storage.manual_removal(ref)
+            outcome.bytes_left_public = storage.bytes_stay_public(ref)
+            (_warn if outcome.bytes_left_public else _info)(outcome.bytes_note)
         else:
             try:
                 outcome.bytes_deleted, outcome.bytes_note = storage.delete_bytes(ref, video.get("contentHash") or "")
@@ -2851,9 +2896,11 @@ def _revoke(
                     f"They may still be public at {_safe(where)}: delete them manually."
                 ) from e
     elif storage.public_url(ref):
-        outcome.bytes_note = (
-            f"the bytes are still publicly reachable at {storage.public_url(ref)}; "
+        how = (
             "pass --delete-bytes to remove them"
+            if ref.get("kind") in storage.DELETABLE_KINDS
+            else storage.manual_removal(ref)
         )
+        outcome.bytes_note = f"the bytes are still publicly reachable at {storage.public_url(ref)}; {how}"
         _warn(outcome.bytes_note)
     return outcome
