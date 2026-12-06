@@ -26,12 +26,12 @@ TERMS = dict(
 )
 
 
-def run(*args, input=None):  # noqa: A002 — CliRunner's name
+def run(*args, input=None):
     return CliRunner().invoke(cli.main, list(args), input=input)
 
 
 def test_every_command_has_help():
-    for name, _cmd in cli.main.commands.items():
+    for name in cli.main.commands:
         assert run(name, "--help").exit_code == 0, name
     for name in cli.appview.commands:
         assert run("appview", name, "--help").exit_code == 0, name
@@ -157,7 +157,7 @@ def test_attach_pins_video_version_and_is_one_per_video(fake_client):
 
 def test_attach_replace_creates_when_absent_and_reports_concurrent_change(fake_client, monkeypatch):
     vuri = _add_video_v2(fake_client)
-    _, cid, _, replaced = _core._attach(fake_client, vuri, replace=True, validate=None, **TERMS)
+    _, _cid, _, replaced = _core._attach(fake_client, vuri, replace=True, validate=None, **TERMS)
     assert not replaced and fake_client.repo.calls[-1][0] == "create"
     real_get = fake_client.repo.get_record
 
@@ -203,7 +203,7 @@ def test_register_local_never_publishes_paths(fake_client, tmp_path, monkeypatch
     f.parent.mkdir()
     f.write_bytes(b"video bytes")
     opts = {**VOPTS, "keep_metadata": True}  # no ffmpeg here
-    uri, _, rec = _core._register(fake_client, f, storage_kind="local", **opts)
+    _uri, _, rec = _core._register(fake_client, f, storage_kind="local", **opts)
     assert rec["storageRef"]["value"] == rec["contentHash"] + ".mp4" and rec["mimeType"] == "video/mp4"
     with pytest.raises(ConsentVidError, match="already registered"):
         _core._register(fake_client, f, storage_kind="local", **opts)
@@ -275,7 +275,7 @@ def test_register_cleans_up_bytes_if_record_write_fails(fake_client, tmp_path, m
     _fake_media(monkeypatch)
     monkeypatch.setattr("consentvid.storage.upload", _upload())
     deleted = []
-    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, h: deleted.append((ref, h)) or "ok")
+    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, h: deleted.append((ref, h)) or (True, "ok"))
 
     def boom(p):
         raise RuntimeError("PDS down")
@@ -294,7 +294,7 @@ def test_failed_register_never_deletes_an_object_it_did_not_create(fake_client, 
     _fake_media(monkeypatch)
     monkeypatch.setattr("consentvid.storage.upload", _upload(created=False))
     deleted = []
-    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, h: deleted.append(ref) or "ok")
+    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, h: deleted.append(ref) or (True, "ok"))
 
     def boom(p):
         raise RuntimeError("PDS down")
@@ -329,7 +329,7 @@ def test_metadata_is_stripped(fake_client, tmp_path):
         ],
         check=True,
     )
-    uri, _, rec = _core._register(fake_client, f, storage_kind="local", **VOPTS)
+    _uri, _, rec = _core._register(fake_client, f, storage_kind="local", **VOPTS)
     clean = tmp_path / "gps.clean.mp4"
     assert clean.exists() and rec["contentHash"] == cli.hash_file(clean)
     assert rec["width"] == 64 and rec["durationMs"] == 1000
@@ -376,7 +376,7 @@ def test_shared_bytes_not_deleted_on_failed_write(fake_client, tmp_path, monkeyp
     url = "https://r2.example/videos/x"
     monkeypatch.setattr("consentvid.storage.upload", _upload(url))
     deleted = []
-    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, h: deleted.append(ref) or "ok")
+    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, h: deleted.append(ref) or (True, "ok"))
     _add_video(fake_client, storageRef={"kind": "r2", "value": url})
 
     def boom(p):
@@ -536,7 +536,7 @@ def test_revoke_delete_bytes_passes_the_content_hash(fake_client, monkeypatch):
     vuri = _add_video(fake_client, contentHash=h)
     monkeypatch.setattr(_core, "get_client", lambda: fake_client)
     got = []
-    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, ch: got.append((ref, ch)) or "deleted")
+    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, ch: got.append((ref, ch)) or (True, "deleted"))
     r = run("revoke", vuri, "--delete-bytes", "-y")
     assert r.exit_code == 0, r.output
     assert got == [(video_record(contentHash=h)["storageRef"], h)]
@@ -561,7 +561,7 @@ def test_revoke_delete_bytes_failure_says_bytes_may_be_public(fake_client, monke
 # ---------------------- R3-09: a failed register never unpins a pin it didn't create
 
 
-@pytest.mark.parametrize("body,unpinned", [({"isDuplicate": True}, False), ({}, False), ({"isDuplicate": False}, True)])
+@pytest.mark.parametrize("body,unpinned", [({"isDuplicate": True}, False), ({}, True), ({"isDuplicate": False}, True)])
 def test_failed_register_never_unpins_an_existing_pinata_pin(fake_client, tmp_path, monkeypatch, body, unpinned):
     import httpx
 
@@ -789,8 +789,9 @@ class _SessionClient:
         self.com.atproto = type("A", (), {})()
         self.com.atproto.server = self
 
-    def _import_session_string(self, s):
-        self.calls.append(("import", s))
+    def login(self, *, session_string, fetch_bsky_profile):
+        assert fetch_bsky_profile is False, "restoring a session must not look up the profile"
+        self.calls.append(("import", session_string))
 
     def _get_refresh_auth_headers(self):
         return {"Authorization": "Bearer refresh"}
@@ -912,7 +913,7 @@ def test_export_uses_only_the_sidecar_consent(monkeypatch, tmp_path):
     assert json.loads(out.read_text())["distribution"] == []  # the mis-keyed one never stands in
     assert "is invalid" in r.output and "record key doesn't match its video" in r.output
     listing[C][0].value = consent_record()
-    r = run("export", str(out), "--repo", ALICE)
+    r = run("export", str(out), "--repo", ALICE, "--force")
     (fo,) = json.loads(out.read_text())["distribution"]
     assert fo["cv:consentReceipt"]["atUri"].endswith(f"/{K1}")
 
@@ -1006,7 +1007,7 @@ def test_c2pa_signer_key_is_created_private(tmp_path, monkeypatch):
     monkeypatch.setattr(paths.os, "open", spy)
     old = os.umask(0o022)
     try:
-        cert, key = ce.ensure_signer_cert()
+        _cert, key = ce.ensure_signer_cert()
     finally:
         os.umask(old)
     assert stat.S_IMODE(key.stat().st_mode) == 0o600
@@ -1038,7 +1039,7 @@ def _contribute(fake_client, tmp_path, monkeypatch, deleted=None):
     _fake_media(monkeypatch)
     monkeypatch.setattr("consentvid.storage.upload", _upload())
     monkeypatch.setattr(
-        "consentvid.storage.delete_bytes", lambda ref, h: (deleted.append(ref) if deleted is not None else None) or "ok"
+        "consentvid.storage.delete_bytes", lambda ref, h: (deleted.append(ref) if deleted is not None else None) or (True, "ok")
     )
     monkeypatch.setattr(_core, "get_client", lambda: fake_client)
     f = tmp_path / "clip.mp4"
@@ -1124,7 +1125,7 @@ def test_rate_limited_register_keeps_the_uploaded_bytes(fake_client, tmp_path, m
     _fake_media(monkeypatch)
     monkeypatch.setattr("consentvid.storage.upload", _upload())
     deleted = []
-    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, h: deleted.append(ref) or "ok")
+    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, h: deleted.append(ref) or (True, "ok"))
 
     def limited(p):
         raise _rate_limited_error()
@@ -1177,8 +1178,12 @@ class _LoginClient:
     def _profile(self, *a, **k):
         raise AssertionError("getProfile (AppView) must not be called")
 
-    def login(self, *a, **k):
-        raise AssertionError("Client.login must not be called")
+    def login(self, *a, session_string=None, fetch_bsky_profile=True, **k):
+        # Only the request-free form is allowed: restore a saved session, no profile lookup.
+        if a or k or session_string is None or fetch_bsky_profile:
+            raise AssertionError("Client.login must only restore a session, without the profile lookup")
+        self.imported = session_string
+        self._session_for(_LoginClient.session_pds)
 
     def _session_for(self, pds):
         from types import SimpleNamespace
@@ -1196,10 +1201,6 @@ class _LoginClient:
             raise _LoginClient.create_error
         self._session_for(self.base_url)
         return SimpleNamespace(did=ALICE, handle="alice.example.com", **_LoginClient.session_info)
-
-    def _import_session_string(self, s):
-        self.imported = s
-        self._session_for(_LoginClient.session_pds)
 
     def _get_session(self):
         from types import SimpleNamespace
@@ -1406,7 +1407,7 @@ def test_two_factor_error_is_explained(login_env):
         Response(success=False, status_code=401, content=XrpcError(error="AuthFactorTokenRequired", message="x"),
                  headers={})
     )
-    with pytest.raises(ConfigError, match="email code .* use an app password"):
+    with pytest.raises(ConfigError, match=r"email code .* use an app password"):
         _core._session_client("alice.example.com", "pw")
 
 
@@ -1689,7 +1690,7 @@ def test_contribute_that_commits_then_times_out_succeeds(fake_client, tmp_path, 
 def _register_upload(fake_client, tmp_path, monkeypatch, deleted):
     _fake_media(monkeypatch)
     monkeypatch.setattr("consentvid.storage.upload", _upload())
-    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, h: deleted.append(ref) or "ok")
+    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, h: deleted.append(ref) or (True, "ok"))
     f = tmp_path / "clip.mp4"
     f.write_bytes(b"bytes")
     return f
@@ -1700,7 +1701,7 @@ def test_register_uses_a_client_chosen_record_key(fake_client, tmp_path, monkeyp
 
     f = _register_upload(fake_client, tmp_path, monkeypatch, [])
     uri, _, _ = _core._register(fake_client, f, storage_kind="r2", **VOPTS)
-    ((op, params),) = [c for c in fake_client.repo.calls if c[0] == "create"]
+    ((_op, params),) = [c for c in fake_client.repo.calls if c[0] == "create"]
     assert is_tid(params["rkey"]) and uri.endswith("/" + params["rkey"])
 
 
@@ -1790,7 +1791,8 @@ def test_new_client_waits_long_enough_for_a_commit():
 # ------------------- R3-13: a new login ends the session it replaces
 
 
-def test_login_ends_the_previous_session_before_creating_one(login_env, monkeypatch):
+def test_login_ends_the_previous_session_after_creating_one(login_env, monkeypatch):
+    """R3-13, and R2C-06e: the new session first, then the old one ends."""
     _core.SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
     _core.SESSION_PATH.write_text("old-session")
     monkeypatch.setenv("CONSENTVID_HANDLE", "alice.example.com")
@@ -1799,12 +1801,25 @@ def test_login_ends_the_previous_session_before_creating_one(login_env, monkeypa
     assert r.exit_code == 0, r.output
     enders = [i for i, c in enumerate(_LoginClient.instances) if c.imported == "old-session" and c.deleted]
     creators = [i for i, c in enumerate(_LoginClient.instances) if c.sessions]
-    assert enders and creators and enders[0] < creators[0]
+    assert enders and creators and creators[0] < enders[0]
     ender = _LoginClient.instances[enders[0]]
     # deleteSession with the old session's REFRESH token, sent to its own PDS.
     assert ender.deleted == [{"headers": {"Authorization": "Bearer refresh"}, "ignore_session_check": True}]
     assert ender._session.pds_endpoint == _LoginClient.session_pds
     assert "Ended the previous session" in r.output
+
+
+def test_login_with_a_wrong_password_keeps_the_previous_session(login_env, monkeypatch):
+    """R2C-06e: a refused login ends nothing and keeps the cached session."""
+    _core.SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _core.SESSION_PATH.write_text("old-session")
+    _LoginClient.create_error = RuntimeError("AuthenticationRequired: Invalid identifier or password")
+    monkeypatch.setenv("CONSENTVID_HANDLE", "alice.example.com")
+    monkeypatch.setenv("CONSENTVID_APP_PASSWORD", "typo")
+    r = CliRunner().invoke(cli.main, ["login"])
+    assert r.exit_code != 0
+    assert not any(c.deleted for c in _LoginClient.instances)
+    assert _core.SESSION_PATH.read_text() == "old-session" and "Ended the previous session" not in r.output
 
 
 def test_a_failing_delete_session_does_not_block_login(login_env, monkeypatch):
@@ -1861,3 +1876,71 @@ def test_verify_command_separates_relay_processing_from_account_status(monkeypat
     r = run("verify", f"at://{ALICE}/org.consentvid.consent/{K1}")
     assert r.exit_code == code, r.output
     assert text in r.output
+
+
+@pytest.mark.parametrize("flags, witness, note", [
+    ([], None, "rollback not checked: the relay named no revision for this repo"),
+    (["--no-relay-status"], "3maaaaaaaaaa2", "rollback not checked: relay checks are off"),
+    ([], "3maaaaaaaaaa2", None),
+])
+def test_verify_command_says_when_rollback_was_not_checked(monkeypatch, flags, witness, note):
+    """R2V-04: `verify` reports an unchecked rollback like resync does."""
+    from conftest import consent_record
+    from consentvid import resync
+    from consentvid import verify as vf
+    from consentvid.verify import VerifiedRecord
+
+    monkeypatch.setattr(vf, "fetch_verified", lambda at: VerifiedRecord(str(at), True, "bafyc", consent_record(), "3maaaaaaaaaa2", True))
+    monkeypatch.setattr(resync, "witness_rev_of", lambda did: witness)
+    monkeypatch.setattr(resync, "_relay_lookup", lambda did: (True, None))
+    resync.clear_relay_cache()
+    uri = f"at://{ALICE}/org.consentvid.consent/{K1}"
+    r = run("verify", uri, *flags)
+    assert r.exit_code == 0, r.output
+    if note:
+        assert f"note: {note}" in r.output
+    else:
+        assert "rollback not checked" not in r.output
+    j = json.loads(run("verify", uri, "--json", *flags).output)
+    assert j["rollbackNote"] == note
+
+
+@pytest.mark.parametrize("expires_at, expired", [("2026-01-02T00:00:00.000Z", True), ("2999-01-01T00:00:00.000Z", False)])
+def test_verify_command_exits_1_for_an_expired_consent(monkeypatch, expires_at, expired):
+    """A consent past its expiresAt grants nothing: verify says so and exits 1."""
+    from conftest import consent_record
+    from consentvid import resync
+    from consentvid import verify as vf
+    from consentvid.verify import VerifiedRecord
+
+    record = consent_record(expiresAt=expires_at)
+    monkeypatch.setattr(vf, "fetch_verified", lambda at: VerifiedRecord(str(at), True, "bafyc", record, "3maaaaaaaaaa2", True))
+    monkeypatch.setattr(resync, "witness_rev_of", lambda did: "3maaaaaaaaaa2")
+    monkeypatch.setattr(resync, "_relay_lookup", lambda did: (True, None))
+    resync.clear_relay_cache()
+    uri = f"at://{ALICE}/org.consentvid.consent/{K1}"
+    r = run("verify", uri)
+    j = run("verify", uri, "--json")
+    if expired:
+        assert r.exit_code == 1, r.output
+        assert f"EXPIRED: this consent ended at {expires_at}; it grants nothing now" in r.output
+        assert j.exit_code == 1 and json.loads(j.output)["expired"] == expires_at
+    else:
+        assert r.exit_code == 0, r.output
+        assert "EXPIRED" not in r.output
+        assert j.exit_code == 0 and json.loads(j.output)["expired"] is None
+
+
+def test_verify_command_does_not_call_a_video_expired(monkeypatch):
+    """Only consents expire: a video record with an expiresAt-like field is not judged by it."""
+    from consentvid import resync
+    from consentvid import verify as vf
+    from consentvid.verify import VerifiedRecord
+
+    record = video_record(expiresAt="2000-01-01T00:00:00.000Z")
+    monkeypatch.setattr(vf, "fetch_verified", lambda at: VerifiedRecord(str(at), True, "bafyv", record, "3maaaaaaaaaa2", True))
+    monkeypatch.setattr(resync, "witness_rev_of", lambda did: "3maaaaaaaaaa2")
+    monkeypatch.setattr(resync, "_relay_lookup", lambda did: (True, None))
+    resync.clear_relay_cache()
+    j = json.loads(run("verify", f"at://{ALICE}/org.consentvid.video/{K1}", "--json").output)
+    assert j["expired"] is None

@@ -540,7 +540,7 @@ def test_valid_language_vectors(tag):
     assert not validate_in_repo(V, video_record(language=tag), ALICE)
 
 
-@pytest.mark.parametrize("tag", _lang_vectors("language_syntax_invalid.txt") + ["i", "sl-rozaj-rozaj"])
+@pytest.mark.parametrize("tag", [*_lang_vectors("language_syntax_invalid.txt"), "i", "sl-rozaj-rozaj"])
 def test_invalid_language_vectors(tag):
     from consentvid.validate import is_language
 

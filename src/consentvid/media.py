@@ -5,7 +5,8 @@ video containers — Apple even writes a timed-metadata track ("mebx") with
 location, and XMP/vendor boxes carry more. Once uploaded to public storage
 those bytes are effectively permanent, so ConsentVid strips identifying
 metadata *before* hashing and uploading, by default. Stripping is a lossless
-stream copy (no re-encode) that keeps only the main video and audio streams:
+stream copy (no re-encode) that keeps only the main (first) video stream and
+the audio streams:
 
 * all container and stream metadata, chapters, XMP and vendor boxes are dropped;
 * data, subtitle and attachment streams (GPS tracks, GoPro GPMF telemetry) and
@@ -30,6 +31,11 @@ stream copy (no re-encode) that keeps only the main video and audio streams:
   frames carry EXIF, ProRes, ...) is refused: transcode first. AAC with a
   program config element (channelConfiguration 0, whose comment_field holds
   up to 255 free bytes) is refused too;
+* ICC colour profiles (MP4/MOV 'colr' boxes of type 'prof'/'rICC', which
+  ffmpeg copies byte for byte and whose description, copyright and device
+  tags are free text) are dropped: overwritten in place by a 'free' box of
+  the same size, so the next stripping pass leaves no colr box at all. Any
+  ICC profile still present at the end fails the strip;
 * a file whose container doesn't match its name (an MP4 named .ts), an MP4
   track with more than one sample description, or an output with a
   different packet count than the input is refused (each would let a
@@ -43,9 +49,14 @@ bits, is not touched.
 
 Every input is untrusted. Paths are passed as ``file:<absolute path>`` with a
 ``file``-only protocol whitelist (a name starting with '-' is never parsed as
-an option), and only real video container formats are accepted (a text
-playlist named ``.mp4`` is refused, so ffmpeg cannot be steered into reading
-other local files).
+an option) and a ``-format_whitelist`` of the video container demuxers we
+accept on every ffprobe/ffmpeg run, so a playlist or ffconcat file (even one
+named ``.mp4``) is refused before its demuxer opens anything: ffmpeg cannot
+be steered into reading other local files, not even while sniffing. The
+ffmpeg/ffprobe binaries are found on PATH as absolute paths, never in the
+current directory (a dataset folder could plant one there), every run
+has a time limit, and runs with a minimal environment (no CONSENTVID_*
+secrets).
 """
 
 from __future__ import annotations
@@ -87,10 +98,17 @@ _BENIGN_TAGS = frozenset(
     }
 )
 # Demuxers we accept. ffprobe sniffs content, so a file named .mp4 could be an
-# ffconcat/HLS playlist or an image sequence; those are refused.
+# ffconcat/HLS playlist or an image sequence; those are refused, by
+# -format_whitelist before any of them opens a file, and again after probing.
 _ALLOWED_FORMATS = frozenset(
     {"mov", "mp4", "m4a", "3gp", "3g2", "mj2", "matroska", "webm", "avi", "mpegts", "mpeg"}
 )
+_FORMAT_WHITELIST = ",".join(sorted(_ALLOWED_FORMATS))
+# Every input option list starts with these: only local files, only the
+# container demuxers above.
+_INPUT_GUARDS = ("-protocol_whitelist", "file", "-format_whitelist", _FORMAT_WHITELIST)
+_PROBE_TIMEOUT_S = 120
+_COPY_TIMEOUT_S = 3600  # a full pass over a long file (stream copy, packet count)
 # Bitstream filters per codec: ALLOWLISTS of NAL unit / OBU types (R3-12).
 # H.264: slices incl. data partitions and IDR (1-5), SPS/PPS/AUD/end of
 #   sequence/end of stream (7-11). Drops SEI (6), filler (12), SPS extension
@@ -136,11 +154,20 @@ class Probe:
     video_codecs: list[str] = field(default_factory=list)  # main (non-cover) video streams, in order
     audio_codecs: list[str] = field(default_factory=list)
     dolby_vision: bool = False  # a DOVI configuration record on a video stream
+    icc_profiles: list[str] = field(default_factory=list)  # streams carrying an ICC profile (free text)
     content_hash: str | None = None  # set by sanitise(): hash of the bytes it produced
 
     @property
     def needs_sanitising(self) -> bool:
-        return bool(self.sensitive_tags or self.unknown_tags or self.extra_streams)
+        return bool(self.sensitive_tags or self.unknown_tags or self.extra_streams or self.icc_profiles)
+
+    def listed(self, limit: int = 6) -> list[str]:
+        """What needs sanitising, for messages (values are untrusted: the
+        caller escapes them)."""
+        found = [f"{k}={v}" for k, v in {**self.sensitive_tags, **self.unknown_tags}.items()]
+        found += [f"{s}: ICC colour profile" for s in self.icc_profiles]
+        found += [f"extra stream {s}" for s in self.extra_streams]
+        return found[:limit]
 
     def record_fields(self) -> dict:
         out = {}
@@ -153,12 +180,83 @@ class Probe:
         return out
 
 
+def _tool(name: str) -> str | None:
+    """The absolute path of ffmpeg/ffprobe on PATH, or None if absent.
+    Refuses a relative PATH entry ('.', '') and the current directory: a
+    dataset or download folder could hold a planted binary of that name."""
+    found = shutil.which(name)
+    if found is None:
+        return None
+    if not os.path.isabs(found) or Path(found).resolve().parent == Path.cwd().resolve():
+        raise ConfigError(
+            f"refusing to run {name} from the current directory ({found}): take '.' and relative entries "
+            f"out of PATH, or run consentvid from another directory"
+        )
+    return found
+
+
 def have_ffprobe() -> bool:
-    return shutil.which("ffprobe") is not None
+    return _tool("ffprobe") is not None
 
 
 def have_ffmpeg() -> bool:
-    return shutil.which("ffmpeg") is not None
+    return _tool("ffmpeg") is not None
+
+
+# The only environment ffmpeg/ffprobe get: what finding and loading the
+# binary needs. Secrets loaded from config.env (app password, R2/Pinata/
+# PeerTube credentials) live in os.environ and must not reach a child that
+# parses untrusted files (R2C-06a).
+_CHILD_ENV_KEYS = ("PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "TEMP", "TMP", "LD_LIBRARY_PATH",
+                   "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH")
+
+
+def _child_env() -> dict[str, str]:
+    env = {k: os.environ[k] for k in _CHILD_ENV_KEYS if os.environ.get(k)}
+    env["LC_ALL"] = "C"
+    return env
+
+
+def _run(name: str, args: list[str], *, timeout: int, what: str) -> str:
+    """Run ffmpeg/ffprobe ``name`` on an untrusted file and return its
+    stdout. ``what`` names the file in errors. Every failure, a time-out
+    included, is a ConsentVidError."""
+    exe = _tool(name)
+    if exe is None:
+        raise ConfigError(f"{name} is required (brew install ffmpeg)")
+    try:
+        return subprocess.run(
+            [exe, *args], capture_output=True, text=True, check=True, timeout=timeout, env=_child_env()
+        ).stdout
+    except subprocess.CalledProcessError as e:
+        raise ConsentVidError(f"{name} could not process {what}: {(e.stderr or '').strip()}") from e
+    except subprocess.TimeoutExpired as e:
+        raise ConsentVidError(f"{name} took longer than {timeout} s on {what}; giving up") from e
+
+
+def _run_log(name: str, args: list[str], log: Path, *, timeout: int, what: str) -> None:
+    """Like _run, but ffmpeg's log (stderr) goes to the file ``log`` (it can
+    be large: trace_headers prints every syntax element)."""
+    exe = _tool(name)
+    if exe is None:
+        raise ConfigError(f"{name} is required (brew install ffmpeg)")
+    with Path(log).open("w", encoding="utf-8", errors="replace") as err:
+        try:
+            done = subprocess.run([exe, *args], check=False, stdout=subprocess.DEVNULL, stderr=err, text=True,
+                                  timeout=timeout,
+                                  env=_child_env())
+        except subprocess.TimeoutExpired as e:
+            raise ConsentVidError(f"{name} took longer than {timeout} s on {what}; giving up") from e
+    if done.returncode != 0:
+        with Path(log).open(encoding="utf-8", errors="replace") as f:
+            tail = [line.strip() for line in f if line.strip() and not line.startswith("[trace_headers")][-3:]
+        raise ConsentVidError(f"{name} could not process {what}: {' / '.join(tail) or f'exit {done.returncode}'}")
+
+
+def _ffprobe_json(path: Path, *args: str, timeout: int = _PROBE_TIMEOUT_S) -> dict:
+    out = _run("ffprobe", ["-v", "error", *_INPUT_GUARDS, *args, "-of", "json", _ff_path(path)],
+               timeout=timeout, what=Path(path).name)
+    return json.loads(out or "{}")
 
 
 def _ff_path(path: Path) -> str:
@@ -182,7 +280,7 @@ def _record_int(value) -> int | None:
     if isinstance(value, bool):
         return None
     try:
-        n = int(round(float(value)))
+        n = round(float(value))
     except (TypeError, ValueError, OverflowError):
         return None
     return n if 0 <= n <= MAX_RECORD_INT else None
@@ -193,30 +291,7 @@ def probe(path: Path) -> Probe | None:
     ConsentVidError for anything that isn't a supported video container."""
     if not have_ffprobe():
         return None
-    try:
-        out = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-export_xmp",
-                "1",
-                "-show_format",
-                "-show_streams",
-                "-of",
-                "json",
-                _ff_path(path),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=120,
-        ).stdout
-    except subprocess.CalledProcessError as e:
-        raise ConsentVidError(f"ffprobe could not read {Path(path).name}: {e.stderr.strip()}") from e
-    data = json.loads(out or "{}")
+    data = _ffprobe_json(path, "-export_xmp", "1", "-show_format", "-show_streams")
     streams = data.get("streams", [])
     fmt = data.get("format", {})
     names = [n for n in str(fmt.get("format_name") or "").split(",") if n]
@@ -237,6 +312,12 @@ def probe(path: Path) -> Probe | None:
         for sd in (s.get("side_data_list") or [])
         if isinstance(sd, dict)
     )
+    p.icc_profiles = [
+        f"stream{s.get('index')}"
+        for s in streams
+        if any(isinstance(sd, dict) and "icc" in str(sd.get("side_data_type", "")).lower()
+               for sd in (s.get("side_data_list") or []))
+    ]
     p.width, p.height = _record_int(video.get("width")), _record_int(video.get("height"))
     dur = video.get("duration") or fmt.get("duration")
     if dur not in (None, "N/A"):
@@ -322,19 +403,17 @@ def sanitise(src: Path, dst: Path) -> Probe:
     with tempfile.TemporaryDirectory(dir=home, prefix="sanitise-") as tmpdir:
         tmp = Path(tmpdir) / f"clean{dst.suffix.lower()}"
         cmd = [
-            "ffmpeg",
             "-nostdin",
             "-v",
             "error",
             "-n",
-            "-protocol_whitelist",
-            "file",
+            *_INPUT_GUARDS,
             "-f",
             src_probe.format_name,
             "-i",
             _ff_path(src),
             "-map",
-            "0:V",  # capital V: video streams that are NOT attached pictures
+            "0:V:0",  # capital V: the first video stream that is NOT an attached picture
             "-map",
             "0:a?",
             "-map_metadata",
@@ -348,23 +427,32 @@ def sanitise(src: Path, dst: Path) -> Probe:
             "-fflags",
             "+bitexact",
         ]
-        for i, codec in enumerate(src_probe.video_codecs):
-            if codec in _SEI_FILTERS:
-                cmd += [f"-bsf:v:{i}", _SEI_FILTERS[codec]]
+        main_codec = src_probe.video_codecs[0]
+        if main_codec in _SEI_FILTERS:
+            cmd += ["-bsf:v:0", _SEI_FILTERS[main_codec]]
         if tmp.suffix in (".mp4", ".m4v", ".mov"):
             cmd += ["-movflags", "+faststart"]  # moov first: streamable over HTTP
         cmd.append(_ff_path(tmp))
-        try:
-            subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=3600)
-        except subprocess.CalledProcessError as e:
-            raise ConsentVidError(f"ffmpeg failed to sanitise {src.name}: {e.stderr.strip()}") from e
+        _run("ffmpeg", cmd, timeout=_COPY_TIMEOUT_S, what=src.name)
+        if tmp.suffix in _FORMAT_SUFFIXES["mov"]:
+            _drop_icc_profiles(tmp)
         _clean_codec_config(tmp)
         _check_aac_configs(tmp)
         _check_packet_counts(src, tmp)
         result = probe(tmp)
+        if result is not None and result.icc_profiles and not (result.sensitive_tags or result.unknown_tags
+                                                                or result.extra_streams):
+            # Only colr boxes in MP4/MOV are rewritten; ffmpeg can't drop a
+            # profile on a stream copy, so anything else is refused.
+            raise ConsentVidError(
+                f"{Path(src).name} carries an ICC colour profile (free-text description, copyright and device "
+                "tags) that stripping can't remove from this container; transcode it first "
+                "(e.g. ffmpeg -i in -c:v libx264 -c:a aac out.mp4), or pass --keep-metadata"
+            )
         if result is None or result.needs_sanitising:
             leftover = (
-                {**result.sensitive_tags, **result.unknown_tags, "streams": result.extra_streams}
+                {**result.sensitive_tags, **result.unknown_tags, "streams": result.extra_streams,
+                 "icc": result.icc_profiles}
                 if result
                 else "unknown"
             )
@@ -384,7 +472,7 @@ def _check_codecs(src: Path, p: Probe) -> None:
             "metadata stripping. Transcode it first (e.g. ffmpeg -i in -c:v libx265 -c:a aac out.mp4), "
             "or pass --keep-metadata."
         )
-    for c in p.video_codecs:
+    for c in p.video_codecs[:1]:  # only the main video stream is kept
         if c not in _VIDEO_CODECS:
             raise ConsentVidError(
                 f"{Path(src).name}: video codec {c!r} can't be stripped of metadata losslessly "
@@ -463,21 +551,79 @@ def _mp4_sample_description_counts(path: Path) -> list[int]:
     return counts
 
 
+_ICC_COLR_TYPES = (b"prof", b"rICC")
+_VISUAL_ENTRY_HEADER = 78  # SampleEntry (8) + VisualSampleEntry fields (70)
+
+
+def _drop_icc_profiles(path: Path) -> int:
+    """Overwrite each 'colr' box holding an ICC profile in a video sample
+    entry of an MP4/MOV with a 'free' box of the same size (all zeros), in
+    place, so no offset moves (R2C-02). ffmpeg reads the colr box into ICC
+    side data and writes it back byte for byte on a stream copy; with no
+    option to drop it, this is the only way short of a transcode. The next
+    stripping pass reads no profile and writes no colr box. Returns how many
+    were overwritten."""
+    import mmap
+    import struct
+
+    count = 0
+
+    def boxes(mm, start: int, end: int):
+        pos = start
+        while pos + 8 <= end:
+            size, kind = struct.unpack(">I4s", mm[pos : pos + 8])
+            hdr = 8
+            if size == 1:
+                if pos + 16 > end:
+                    return
+                size, hdr = struct.unpack(">Q", mm[pos + 8 : pos + 16])[0], 16
+            elif size == 0:
+                size = end - pos
+            if size < hdr or pos + size > end:
+                raise ConsentVidError("malformed MP4 box structure; refusing")
+            yield kind, pos, pos + hdr, pos + size
+            pos += size
+
+    def walk(mm, start: int, end: int, depth: int, video: bool) -> None:
+        nonlocal count
+        for kind, _pos, a, b in boxes(mm, start, end):
+            if depth < len(_MP4_CONTAINERS) and kind == _MP4_CONTAINERS[depth]:
+                if kind == b"trak":
+                    video = False
+                    for k2, _, a2, b2 in boxes(mm, a, b):
+                        if k2 == b"mdia":
+                            for k3, _, a3, _ in boxes(mm, a2, b2):
+                                if k3 == b"hdlr" and mm[a3 + 8 : a3 + 12] == b"vide":
+                                    video = True
+                walk(mm, a, b, depth + 1, video)
+            elif kind == b"stsd" and depth == len(_MP4_CONTAINERS) and video:
+                for _, _, ea, eb in boxes(mm, a + 8, b):
+                    for child, cpos, ca, cb in boxes(mm, ea + _VISUAL_ENTRY_HEADER, eb):
+                        if child == b"colr" and mm[ca : ca + 4] in _ICC_COLR_TYPES:
+                            mm[cpos + 4 : cpos + 8] = b"free"
+                            mm[ca:cb] = bytes(cb - ca)
+                            count += 1
+
+    with Path(path).open("r+b") as f:
+        f.seek(0, os.SEEK_END)
+        if f.tell() == 0:
+            return 0
+        with mmap.mmap(f.fileno(), 0) as mm:
+            walk(mm, 0, len(mm), 0, False)
+            mm.flush()
+    return count
+
+
 def _kept_packet_counts(path: Path) -> list[int | None]:
-    """Packets per stream that sanitise keeps (non-cover video, then audio),
-    in output order."""
-    out = subprocess.run(
-        [
-            "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-count_packets",
-            "-show_entries", "stream=index,codec_type,nb_read_packets:stream_disposition=attached_pic",
-            "-of", "json", _ff_path(path),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=3600,
-    ).stdout
-    streams = json.loads(out or "{}").get("streams", [])
+    """Packets per stream that sanitise keeps (the first non-cover video,
+    then audio), in output order."""
+    streams = _ffprobe_json(
+        path,
+        "-count_packets",
+        "-show_entries",
+        "stream=index,codec_type,nb_read_packets:stream_disposition=attached_pic",
+        timeout=_COPY_TIMEOUT_S,
+    ).get("streams", [])
 
     def n(s):
         try:
@@ -487,7 +633,7 @@ def _kept_packet_counts(path: Path) -> list[int | None]:
 
     video = [n(s) for s in streams if s.get("codec_type") == "video" and not _is_cover(s)]
     audio = [n(s) for s in streams if s.get("codec_type") == "audio"]
-    return video + audio
+    return video[:1] + audio
 
 
 def _check_packet_counts(src: Path, out: Path) -> None:
@@ -532,17 +678,7 @@ def _check_aac_configs(path: Path) -> None:
     """Refuse AAC whose configuration has channelConfiguration 0: it is then
     described by a program config element, whose comment_field carries up to
     255 free bytes (an encoder name, or a device serial), also in-band."""
-    out = subprocess.run(
-        [
-            "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-select_streams", "a",
-            "-show_streams", "-show_data", "-of", "json", _ff_path(path),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=120,
-    ).stdout
-    for st in json.loads(out or "{}").get("streams", []):
+    for st in _ffprobe_json(path, "-select_streams", "a", "-show_streams", "-show_data").get("streams", []):
         if st.get("codec_name") != "aac":
             continue
         dump = st.get("extradata")
@@ -558,34 +694,16 @@ def _check_aac_configs(path: Path) -> None:
 
 
 def _first_packet(path: Path, index) -> bytes:
-    out = subprocess.run(
-        [
-            "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-select_streams", str(int(index)),
-            "-read_intervals", "%+#1", "-show_packets", "-show_data", "-of", "json", _ff_path(path),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=120,
-    ).stdout
-    packets = json.loads(out or "{}").get("packets", [])
+    packets = _ffprobe_json(
+        path, "-select_streams", str(int(index)), "-read_intervals", "%+#1", "-show_packets", "-show_data"
+    ).get("packets", [])
     return _parse_hexdump(packets[0].get("data", "")) if packets else b""
 
 
 def _stream_extradata(path: Path) -> list[tuple[str, bytes]]:
     """(codec_name, extradata) of every stream, as ffprobe reports them."""
-    out = subprocess.run(
-        [
-            "ffprobe", "-v", "error", "-protocol_whitelist", "file", "-show_streams", "-show_data",
-            "-of", "json", _ff_path(path),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=120,
-    ).stdout
     result = []
-    for st in json.loads(out or "{}").get("streams", []):
+    for st in _ffprobe_json(path, "-show_streams", "-show_data").get("streams", []):
         dump = st.get("extradata")
         if not isinstance(dump, str) or not dump.strip():
             continue

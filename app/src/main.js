@@ -10,8 +10,8 @@
 import { BrowserOAuthClient, buildAtprotoLoopbackClientMetadata } from '@atproto/oauth-client-browser'
 
 import clientMetadata from '../../web/app/client-metadata.json' with { type: 'json' }
-import { decideTraining, isBotProfile, scanMetadata } from './gates.js'
-import { Mp4Error, isMp4, stripMp4 } from './mp4strip.js'
+import { DAMAGED, decideTraining, isBotProfile, scanMetadata, UNKNOWN_CONTAINER } from './gates.js'
+import { Mp4Error, isMp4, postedVideoProblems, stripMp4 } from './mp4strip.js'
 import {
   AI_PREF_NSID,
   CONSENT_NSID,
@@ -30,7 +30,6 @@ import {
   expiryFrom,
   mimeForName,
   newTid,
-  parseAtUri,
   parsePostParam,
   postSelfLabels,
   rawCid,
@@ -39,6 +38,18 @@ import {
   videoErrors,
   withdrawBody,
 } from './records.js'
+import {
+  RECORD_COLLECTIONS,
+  callbackErrorText,
+  clickGuard,
+  indexRecords,
+  isOwnPost,
+  readCapped,
+  samePlan,
+  str,
+  typedDid,
+  withdrawalPlan,
+} from './safety.js'
 import { LABELS } from './labels.js'
 import { FALLBACK_SCOPE, SCOPE } from './scopes.js'
 import { summaryLines } from './summary.js'
@@ -98,14 +109,23 @@ const state = {
   posts: [], // {uri, cid, value, blob}
   postCursor: null,
   postsDone: false,
-  contributions: new Map(), // post at-uri -> {rkey, video, consent}
-  others: [], // contributions not tied to a post (uploads, CLI): {rkey, video, consent}
+  index: null, // every consentvid record in the account (safety.indexRecords)
+  contributions: new Map(), // post at-uri -> [{rkey, video, consent, ...}, ...] (normally one): index.byPost
+  others: [], // V2 contributions not tied to a post (uploads, CLI): index.uploads
   files: [], // queued uploads: {id, file, title, status}
   selected: new Set(),
   trainingDenied: null,
   deepLink: null,
-  pendingMeta: false,
+  postTitles: new Map(), // post at-uri -> the title to publish (shown and editable)
+  keepMetadata: new Set(), // post URIs / file ids the user chose to publish unchanged, for the next run only
+  deepLinkNote: '',
+  signing: false,
+  signingOut: false,
 }
+
+// Pointer clicks on Sign and Confirm-withdraw count only after the pointer
+// has moved in this page since it got focus (against DoubleClickjacking).
+const guard = clickGuard(window)
 
 async function xrpc(nsid, { params, body } = {}) {
   const qs = params ? `?${new URLSearchParams(params)}` : ''
@@ -174,11 +194,33 @@ async function makeClient() {
         redirect_uris: [`${location.origin}${location.pathname}`],
       })
     : clientMetadata
-  return new BrowserOAuthClient({ clientMetadata: metadata, handleResolver: HANDLE_RESOLVER, responseMode: 'fragment' })
+  return new BrowserOAuthClient({
+    clientMetadata: metadata,
+    handleResolver: HANDLE_RESOLVER,
+    responseMode: 'fragment',
+    // Called when a session is revoked or its refresh fails (not on our own sign-out).
+    onSessionDeleted: (sub) => {
+      if (!state.signingOut && sub === state.did) notice('Your session has ended. Reload the page and sign in again.', 'error')
+    },
+  })
+}
+
+// The DID a handle resolves to, through the same resolver the OAuth library
+// uses, so the account that comes back from sign-in can be checked against it.
+async function resolveTyped(handle) {
+  const did = typedDid(handle)
+  if (did) return did
+  const url = `${HANDLE_RESOLVER}/xrpc/com.atproto.identity.resolveHandle?handle=${encodeURIComponent(handle)}`
+  const res = await fetch(url, { credentials: 'omit', referrerPolicy: 'no-referrer' })
+  if (!res.ok) throw new Error(`the handle ${handle} could not be found`)
+  const out = await res.json()
+  if (!out || !typedDid(out.did)) throw new Error(`the handle ${handle} could not be found`)
+  return out.did
 }
 
 async function signIn(handle, scope = SCOPE) {
-  const st = JSON.stringify({ post: state.deepLink ? state.deepLink.uri : null })
+  const expect = await resolveTyped(handle)
+  const st = JSON.stringify({ post: state.deepLink ? state.deepLink.uri : null, did: expect })
   try {
     await state.client.signIn(handle, { scope, state: st })
   } catch (e) {
@@ -191,8 +233,16 @@ async function signIn(handle, scope = SCOPE) {
       )
       $('notice').append(
         ' ',
-        el('button', { class: 'btn ghost small', type: 'button', onclick: () => signIn(handle, FALLBACK_SCOPE) },
-          'Continue with the broader permission'),
+        el(
+          'button',
+          {
+            class: 'btn ghost small',
+            type: 'button',
+            onclick: () =>
+              signIn(handle, FALLBACK_SCOPE).catch((err) => notice(`Could not start sign-in: ${err.message}`, 'error')),
+          },
+          'Continue with the broader permission',
+        ),
       )
       return
     }
@@ -220,28 +270,27 @@ async function loadAccount() {
   const decision = decideTraining(prefSelf ? prefSelf.value : null, overrides)
   state.trainingDenied = decision.denied ? decision.detail : null
 
-  const [videos, consents] = await Promise.all([listAll(VIDEO_NSID), listAll(CONSENT_NSID)])
-  const consentByKey = new Map(consents.map((r) => [parseAtUri(r.uri)?.rkey, r]))
-  state.contributions.clear()
-  state.others = []
-  for (const v of videos) {
-    const storage = v.value && v.value.storage
-    const postUri = storage && storage.post && storage.post.uri
-    const rkey = parseAtUri(v.uri)?.rkey
-    if (!rkey) continue
-    const entry = { rkey, video: v, consent: consentByKey.get(rkey) || null }
-    if (postUri) state.contributions.set(postUri, entry)
-    else state.others.push(entry)
-  }
+  await loadContributions()
   return true
+}
+
+// Every consentvid record in the account, both record versions, so that
+// every one can be shown and withdrawn (R2W-01). Read again right before
+// signing and before withdrawing (R2W-02).
+async function loadContributions() {
+  const lists = await Promise.all(RECORD_COLLECTIONS.map((nsid) => listAll(nsid)))
+  state.index = indexRecords(Object.fromEntries(RECORD_COLLECTIONS.map((nsid, i) => [nsid, lists[i]])), state.did)
+  state.contributions = state.index.byPost
+  state.others = state.index.uploads
 }
 
 async function loadPosts(pages) {
   for (let i = 0; i < pages && !state.postsDone; i++) {
     const page = await listPage(POST_NSID, state.postCursor)
     for (const r of page.records || []) {
-      const blob = videoBlobOf(r.value)
-      if (blob && !state.posts.some((p) => p.uri === r.uri)) state.posts.push({ uri: r.uri, cid: r.cid, value: r.value, blob })
+      const blob = videoBlobOf(r && r.value)
+      if (!blob || state.posts.some((p) => p.uri === r.uri) || !(await isOwnPost(r, state.did))) continue
+      state.posts.push({ uri: r.uri, cid: r.cid, value: r.value, blob })
     }
     state.postCursor = page.cursor
     if (!page.cursor || !(page.records || []).length) state.postsDone = true
@@ -256,6 +305,10 @@ async function loadDeepLinkedPost() {
     return
   }
   const rec = await getRecord(POST_NSID, at.rkey)
+  if (rec && !(await isOwnPost(rec, state.did))) {
+    notice('Your server returned a post that does not match the link.', 'error')
+    return
+  }
   if (!rec) {
     notice('The linked post no longer exists.', 'error')
     return
@@ -265,8 +318,22 @@ async function loadDeepLinkedPost() {
     notice('The linked post has no video.', 'error')
     return
   }
-  if (!state.posts.some((p) => p.uri === rec.uri)) state.posts.unshift({ uri: rec.uri, cid: rec.cid, value: rec.value, blob })
-  if (!state.contributions.has(rec.uri)) state.selected.add(rec.uri)
+  // The linked post always goes first, and the page says which one it is: a
+  // link must not tick a post the user does not see.
+  state.posts = state.posts.filter((p) => p.uri !== rec.uri)
+  state.posts.unshift({ uri: rec.uri, cid: rec.cid, value: rec.value, blob })
+  if (!state.contributions.has(rec.uri)) {
+    state.selected.add(rec.uri)
+    state.deepLinkNote = `The link you followed selected one video: “${postLabel(state.posts[0])}”. Check it before signing.`
+  }
+}
+
+function postLabel(post) {
+  return str(post.value.text).trim().slice(0, 60) || '(no text)'
+}
+
+function postTitle(post) {
+  return state.postTitles.has(post.uri) ? state.postTitles.get(post.uri) : defaultTitle(post.value)
 }
 
 // --------------------------------------------------------------- render ----
@@ -328,30 +395,42 @@ function renderPosts() {
   list.replaceChildren(
     ...state.posts.map((post) => {
       const contribution = state.contributions.get(post.uri)
-      const text = (post.value.text || '').trim() || '(no text)'
-      const date = (post.value.createdAt || '').slice(0, 10)
+      const text = str(post.value.text).trim() || '(no text)'
+      const date = str(post.value.createdAt).slice(0, 10)
       let withdrawBtn = null
+      let consentState = null
       if (contribution) {
-        withdrawBtn = el(
-          'button',
-          {
-            class: 'btn danger small',
-            type: 'button',
-            'aria-label': `Withdraw: ${text.slice(0, 80)}`,
-            onclick: (e) => withdraw(post, contribution, e.currentTarget),
-          },
-          'Withdraw',
-        )
+        const signed = contribution.filter((c) => c.consent).length
+        consentState =
+          contribution.length > 1
+            ? `${contribution.length} consents for this post; withdrawing removes all of them`
+            : signed
+              ? 'in consentvid'
+              : 'no consent attached'
+        withdrawBtn = withdrawControl({ post: post.uri }, `Withdraw: ${text.slice(0, 80)}`)
       }
       const meta = el(
         'div',
         { class: 'meta' },
         el('span', { class: 'text' }, text),
         el('span', { class: 'date' }, date),
-        contribution
-          ? el('span', { class: 'state' }, contribution.consent ? 'in consentvid' : 'no consent attached')
-          : null,
+        consentState ? el('span', { class: 'state' }, consentState) : null,
       )
+      // The title that will be published, shown and editable when the post is selected.
+      const titleField = contribution
+        ? null
+        : el('label', { class: 'ptitle' }, 'Title (published) ',
+            el('input', {
+              type: 'text',
+              value: postTitle(post),
+              maxlength: '300',
+              required: true,
+              disabled: state.signing,
+              oninput: (e) => {
+                state.postTitles.set(post.uri, e.target.value)
+                update()
+              },
+            }))
       // A selectable post is one <label>: checkbox, thumbnail and text are a single target.
       const body = contribution
         ? el('div', { class: 'pick' }, thumbFor(post), meta)
@@ -362,6 +441,7 @@ function renderPosts() {
               type: 'checkbox',
               'aria-label': `Contribute: ${text.slice(0, 80)}`,
               checked: state.selected.has(post.uri),
+              disabled: state.signing,
               onchange: (e) => {
                 if (e.target.checked) state.selected.add(post.uri)
                 else state.selected.delete(post.uri)
@@ -372,11 +452,60 @@ function renderPosts() {
             thumbFor(post),
             meta,
           )
-      return el('li', { class: `post${state.selected.has(post.uri) ? ' selected' : ''}` }, body, withdrawBtn)
+      return el('li', { class: `post${state.selected.has(post.uri) ? ' selected' : ''}` }, body, withdrawBtn, titleField)
     }),
   )
   $('posts-empty').hidden = state.posts.length > 0
   $('more').hidden = state.postsDone
+  renderRecords()
+}
+
+/** A Withdraw button with its own status line (role=status), which says
+ * what will be deleted and why a click was not counted. */
+function withdrawControl(target, label) {
+  const status = el('span', { class: 'wstatus', role: 'status' })
+  const button = el(
+    'button',
+    {
+      class: 'btn danger small',
+      type: 'button',
+      'aria-label': label,
+      disabled: state.signing,
+      onclick: (e) => withdrawClick(target, e.currentTarget, status, e),
+    },
+    'Withdraw',
+  )
+  return [button, status]
+}
+
+function recordRow(title, date, status, target) {
+  return el(
+    'li',
+    { class: 'post' },
+    el(
+      'div',
+      { class: 'pick' },
+      el('div', { class: 'thumb', 'aria-hidden': 'true' }),
+      el(
+        'div',
+        { class: 'meta' },
+        el('span', { class: 'text' }, title),
+        el('span', { class: 'date' }, date),
+        el('span', { class: 'state' }, status),
+      ),
+    ),
+    withdrawControl(target, `Withdraw: ${title.slice(0, 80)}`),
+  )
+}
+
+function videoTitle(entry) {
+  const v = (entry.video && entry.video.value) || {}
+  return str(v.title).trim() || '(untitled)'
+}
+
+function videoDate(entry) {
+  const v = (entry.video && entry.video.value) || {}
+  return str(v.createdAt).slice(0, 10)
 }
 
 function renderOthers() {
@@ -384,38 +513,41 @@ function renderOthers() {
   list.replaceChildren(
     ...state.others.map((entry) => {
       const v = entry.video.value || {}
-      const kind = (v.storage && v.storage.$type ? v.storage.$type.split('#')[1] : '') || ''
-      const withdrawBtn = el(
-          'button',
-          {
-            class: 'btn danger small',
-            type: 'button',
-            'aria-label': `Withdraw: ${(v.title || '(untitled)').slice(0, 80)}`,
-            onclick: (e) => withdrawOther(entry, e.currentTarget),
-          },
-          'Withdraw',
-        )
+      const kind = (v.storage && str(v.storage.$type).split('#')[1]) || ''
       const status = `${kind === 'pdsBlobRef' ? 'uploaded, ' : ''}${entry.consent ? 'in consentvid' : 'no consent attached'}`
-      return el(
-        'li',
-        { class: 'post' },
-        el(
-          'div',
-          { class: 'pick' },
-          el('div', { class: 'thumb', 'aria-hidden': 'true' }),
-          el(
-            'div',
-            { class: 'meta' },
-            el('span', { class: 'text' }, v.title || '(untitled)'),
-            el('span', { class: 'date' }, (v.createdAt || '').slice(0, 10)),
-            el('span', { class: 'state' }, status),
-          ),
-        ),
-        withdrawBtn,
-      )
+      return recordRow(videoTitle(entry), videoDate(entry), status, { video: entry.uri })
     }),
   )
   $('others-card').hidden = state.others.length === 0
+}
+
+// Every other record in the account that this page can withdraw (R2W-01):
+// contributions whose post is gone or not loaded, consents whose video
+// record is missing, and version-1 records. Record text is untrusted: it
+// goes in as text only.
+function renderRecords() {
+  const rows = []
+  const shown = new Set(state.posts.map((p) => p.uri))
+  for (const [postUri, entries] of state.contributions) {
+    if (shown.has(postUri)) continue
+    const consents = entries.reduce((n, e) => n + e.consents.length, 0)
+    const where = state.postsDone
+      ? 'its Bluesky post is gone'
+      : 'its post is not in the list above (deleted, or older: “Load older posts”)'
+    const what = consents ? `in consentvid${entries.length > 1 ? ` (${entries.length} records)` : ''}` : 'no consent attached'
+    rows.push(recordRow(videoTitle(entries[0]), videoDate(entries[0]), `${what}; ${where}`, { post: postUri }))
+  }
+  for (const entry of state.index ? state.index.legacy : []) {
+    const status = `older record format (version 1); ${entry.consents.length ? 'in consentvid' : 'no consent attached'}`
+    rows.push(recordRow(videoTitle(entry), videoDate(entry), status, { video: entry.uri }))
+  }
+  for (const o of state.index ? state.index.orphans : []) {
+    const v = (o.record && o.record.value) || {}
+    const status = `a consent whose video record is missing${o.version === 1 ? ' (version 1)' : ''}`
+    rows.push(recordRow('(consent without a video record)', str(v.createdAt).slice(0, 10), status, { consent: o.uri }))
+  }
+  $('records').replaceChildren(...rows)
+  $('records-card').hidden = rows.length === 0
 }
 
 function mb(n) {
@@ -436,6 +568,8 @@ function uploadMime(file) {
 
 let fileIds = 0
 function addFiles(files) {
+  // Nothing changes what is being signed while a run is in flight (R2W-06b).
+  if (state.signing) return
   for (const file of files) {
     const problem = fileProblem(file)
     state.files.push({ id: ++fileIds, file, title: '', status: problem ? `Can't upload: ${problem}.` : '', bad: Boolean(problem) })
@@ -480,6 +614,7 @@ function renderFiles() {
                   maxlength: '300',
                   required: true,
                   placeholder: 'e.g. Making pasta at home',
+                  disabled: state.signing,
                   oninput: (e) => {
                     f.title = e.target.value
                     update()
@@ -488,7 +623,7 @@ function renderFiles() {
           f.status ? fileStatus(f) : null,
           f.busy ? el('progress', { 'aria-label': `Working on ${f.file.name}` }) : null,
         ),
-        el('button', { class: 'btn ghost small', type: 'button', hidden: f.busy, onclick: () => removeFile(f) }, 'Remove'),
+        el('button', { class: 'btn ghost small', type: 'button', hidden: f.busy, disabled: state.signing, onclick: () => removeFile(f) }, 'Remove'),
       )
       return f.row
     }),
@@ -550,18 +685,35 @@ function update() {
     errors.push('Your AI-usage preference denies training.')
   const files = readyFiles()
   if (files.some((f) => !cleanLine(f.title))) errors.push('Give every uploaded video a title.')
+  const posts = state.posts.filter((p) => state.selected.has(p.uri))
+  if (posts.some((p) => !cleanLine(postTitle(p)))) errors.push('Give every chosen post a title.')
   if (!state.selected.size && !files.length) errors.unshift('Choose at least one video.')
   const n = state.selected.size + files.length
   const summary = $('summary')
   if (n && terms.modalities.length && terms.purposes.length && terms.modelClasses.length && terms.peoplePresent) {
-    summary.replaceChildren(...summaryLines(terms, n).map((line) => el('p', {}, line)))
+    // Name the videos: what is signed must be visible here, not only in the list above.
+    const names = [...posts.map((p) => cleanLine(postTitle(p))), ...files.map((f) => cleanLine(f.title))]
+    const shown = names.slice(0, 5).map((t) => `“${t || 'untitled'}”`).join(', ')
+    const more = names.length > 5 ? ` and ${names.length - 5} more` : ''
+    // Each chosen post's own adult-content labels go into its record too.
+    const postLabels = posts
+      .map((p) => ({
+        title: cleanLine(postTitle(p)) || 'untitled',
+        labels: [...new Set(postSelfLabels(p.value))].filter((l) => SENSITIVE_SELF_LABELS.includes(l) && !details.labels.includes(l)),
+      }))
+      .filter((p) => p.labels.length)
+    summary.replaceChildren(
+      el('p', {}, `Videos: ${shown}${more}.`),
+      ...summaryLines(terms, n, details, postLabels).map((line) => el('p', {}, line)),
+    )
   } else {
     summary.textContent = 'Choose at least one video and your terms.'
   }
   const list = $('errors')
   list.replaceChildren(...errors.map((e) => el('li', {}, e)))
   list.hidden = errors.length === 0
-  $('sign').disabled = errors.length > 0
+  // Never re-enabled while a run is in flight: a second click would sign twice.
+  $('sign').disabled = errors.length > 0 || state.signing
   const step = errors.length === 0 ? 4 : n ? 3 : 2
   for (const li of document.querySelectorAll('.rail li')) {
     if (li.classList.contains(`r${step}`)) li.setAttribute('aria-current', 'step')
@@ -595,20 +747,23 @@ async function probe(bytes, mimeType) {
   })
 }
 
-async function contributeOne(post, terms, details) {
-  const label = (post.value.text || '').trim().slice(0, 40) || post.uri
+async function contributeOne(post, title, terms, details) {
+  const label = postLabel(post).slice(0, 40)
+  if (state.contributions.has(post.uri)) throw new Error('this post already has a consent; withdraw it first to sign again')
   log(`“${label}”: checking the video…`)
+  if (Number.isFinite(post.blob.size) && post.blob.size > MAX_BLOB_BYTES) throw new Error('the video is too large')
   const res = await xrpc('com.atproto.sync.getBlob', { params: { did: state.did, cid: post.blob.cid } })
-  const bytes = new Uint8Array(await res.arrayBuffer())
-  if (bytes.length > MAX_BLOB_BYTES) throw new Error('the video is too large')
+  const bytes = await readCapped(res, MAX_BLOB_BYTES)
   if ((await rawCid(bytes)) !== post.blob.cid) throw new Error("your server returned bytes that don't match the post")
-  const found = scanMetadata(bytes)
-  if (found.length && !$('keep-metadata').checked) {
-    $('keep-metadata-row').hidden = false
-    throw new Error(
-      `the video carries identifying metadata (${found.join(', ')}). It can't be removed without changing the ` +
-        'post. Delete the post and post a cleaned copy, use “Upload from my computer” instead (it cleans the file), ' +
-        'or tick “include anyway”.',
+  // The stripper's own analysis, as a dry run (R2W-03): the post passes
+  // only if all it would remove is what Bluesky's transcodes carry.
+  const problems = postedVideoProblems(bytes)
+  if (problems.length && !state.keepMetadata.has(post.uri)) {
+    const named = scanMetadata(bytes).filter((l) => l !== UNKNOWN_CONTAINER && l !== DAMAGED)
+    throw new MetadataError(
+      `the video carries metadata or data this page can't confirm is harmless (${[...new Set([...named, ...problems])].join(', ')}). ` +
+        "A post can't be changed: delete the post and post a cleaned copy, or use “Upload from my computer” instead (it cleans the file)",
+      post.uri,
     )
   }
   const measured = await probe(bytes, post.blob.mimeType)
@@ -621,7 +776,7 @@ async function contributeOne(post, terms, details) {
     postUri: post.uri,
     postCid: post.cid,
     post: post.value,
-    video: { title: defaultTitle(post.value), tags: details.tags, labels, probe: { size: bytes.length, ...measured } },
+    video: { title, tags: details.tags, labels, probe: { size: bytes.length, ...measured } },
     terms,
     createdAt,
   })
@@ -633,13 +788,20 @@ async function contributeOne(post, terms, details) {
     await xrpc('com.atproto.repo.applyWrites', { body: withdrawBody(state.did, rkey) })
     throw new Error('your server stored the record differently than expected; nothing was kept')
   }
-  state.contributions.set(post.uri, {
-    rkey,
-    video: { uri: c.videoUri, value: c.video },
-    consent: { uri: `at://${state.did}/${CONSENT_NSID}/${rkey}`, value: c.consent },
-  })
+  rememberSigned(c, rkey)
   state.selected.delete(post.uri)
   log(`“${label}”: consent signed.`, 'ok')
+}
+
+/** Adds a pair just written to the index (the account is read again after
+ * the run; this covers a failed read). */
+function rememberSigned(c, rkey) {
+  const video = { uri: c.videoUri, value: c.video }
+  const consent = { uri: `at://${state.did}/${CONSENT_NSID}/${rkey}`, value: c.consent }
+  const entry = indexRecords({ [VIDEO_NSID]: [video], [CONSENT_NSID]: [consent] }, state.did).videos[0]
+  state.index.videos.push(entry)
+  if (entry.postUri) state.contributions.set(entry.postUri, [...(state.contributions.get(entry.postUri) || []), entry])
+  else state.others.unshift(entry)
 }
 
 async function uploadBlob(bytes, mimeType) {
@@ -667,7 +829,7 @@ async function uploadBlob(bytes, mimeType) {
   return { cid, mimeType: b.mimeType, size: b.size }
 }
 
-async function contributeFile(f, terms, details) {
+async function contributeFile(f, title, terms, details) {
   const mime = uploadMime(f.file)
   setFile(f, 'Reading the file…', true)
   let bytes = new Uint8Array(await f.file.arrayBuffer())
@@ -677,26 +839,27 @@ async function contributeFile(f, terms, details) {
     try {
       const stripped = stripMp4(bytes)
       bytes = stripped.bytes
-      log(`“${cleanLine(f.title)}”: removed ${stripped.removed.join(', ')}.`)
+      log(`“${title}”: removed ${stripped.removed.join(', ')}.`)
     } catch (e) {
       if (!(e instanceof Mp4Error)) throw e
-      if (!$('keep-metadata').checked) {
-        $('keep-metadata-row').hidden = false
-        throw new Error(`its metadata can't be removed in the browser (${e.message}); use the consentvid command-line tool, or tick “include anyway”`)
+      if (!state.keepMetadata.has(f.id)) {
+        throw new MetadataError(
+          `its metadata can't be removed in the browser (${e.message}); use the consentvid command-line tool`,
+          f.id,
+        )
       }
     }
-  } else if (!$('keep-metadata').checked) {
+  } else if (!state.keepMetadata.has(f.id)) {
     // WebM, Matroska, AVI, MPEG: the browser can't rewrite these containers.
-    $('keep-metadata-row').hidden = false
-    throw new Error(
-      'only MP4 and MOV files can be cleaned of identifying metadata in the browser. Convert it to MP4, use the ' +
-        'consentvid command-line tool, or tick “include anyway”',
+    throw new MetadataError(
+      'only MP4 and MOV files can be cleaned of identifying metadata in the browser. Convert it to MP4 or use the ' +
+        'consentvid command-line tool',
+      f.id,
     )
   }
   const found = scanMetadata(bytes)
-  if (found.length && !$('keep-metadata').checked) {
-    $('keep-metadata-row').hidden = false
-    throw new Error(`the file still carries identifying metadata (${found.join(', ')}); tick “include anyway” to upload it`)
+  if (found.length && !state.keepMetadata.has(f.id)) {
+    throw new MetadataError(`the file still carries identifying metadata (${found.join(', ')})`, f.id)
   }
   const measured = await probe(bytes, mime)
   if (original.width && !measured.width) throw new Error("the browser can no longer read the cleaned file's video dimensions; nothing was uploaded")
@@ -710,7 +873,7 @@ async function contributeFile(f, terms, details) {
   const c = await buildUploadContribution({
     did: state.did,
     rkey,
-    video: { title: f.title, mimeType: mime, blob, tags: details.tags, labels: details.labels, probe: measured },
+    video: { title, mimeType: mime, blob, tags: details.tags, labels: details.labels, probe: measured },
     terms,
     createdAt,
   })
@@ -722,96 +885,239 @@ async function contributeFile(f, terms, details) {
     await xrpc('com.atproto.repo.applyWrites', { body: withdrawBody(state.did, rkey) })
     throw new Error('your server stored the record differently than expected; nothing was kept')
   }
-  state.others.unshift({
-    rkey,
-    video: { uri: c.videoUri, value: c.video },
-    consent: { uri: `at://${state.did}/${CONSENT_NSID}/${rkey}`, value: c.consent },
-  })
+  rememberSigned(c, rkey)
   f.done = true
   setFile(f, 'Uploaded and consent signed.')
   log(`“${c.video.title}”: uploaded and consent signed.`, 'ok')
 }
 
-async function withdrawOther(entry, button) {
-  if (button.dataset.confirm !== 'yes') {
-    button.dataset.confirm = 'yes'
-    button.textContent = 'Confirm withdraw'
-    button.setAttribute('aria-label', button.getAttribute('aria-label').replace(/^Withdraw/, 'Confirm withdraw'))
+// Shown when the double-click guard does not count a click (R2W-06d), so a
+// keyboard, switch or screen-reader user whose click arrives like a mouse
+// click is not left wondering.
+const GUARD_TEXT =
+  'That click was not counted: this button accepts only a deliberate click (a protection against hidden ' +
+  'double-click tricks). Move the pointer onto the button and click again, or use the Enter key.'
+
+const plans = new WeakMap() // Confirm-withdraw button -> the plan it shows
+
+function planText(plan, target) {
+  const what = target.post ? 'this post' : target.consent ? 'this consent' : 'this video'
+  const n = (k) => `${k} record${k === 1 ? '' : 's'}`
+  let text = plan.twins
+    ? `Withdrawing deletes ${n(plan.records)} from your account: ${n(plan.primary)} for ${what}, and ` +
+      `${n(plan.twins)} of your other contribution${plan.twins > 2 ? 's' : ''} of the same video file ` +
+      '(the same bytes: withdrawn together, as the command-line tool does).'
+    : `Withdrawing deletes ${n(plan.records)} for ${what} from your account.`
+  if (plan.deletes.some((d) => d.version === 1)) {
+    text += ' Some are in the older record format: if your sign-in does not allow deleting them, this page says so and they stay.'
+  }
+  return `${text} Click “Confirm withdraw” to delete them.`
+}
+
+function showPlan(button, status, plan, target, prefix = '') {
+  plans.set(button, plan)
+  button.dataset.confirm = 'yes'
+  button.dataset.shownAt = String(Date.now())
+  button.textContent = `Confirm withdraw (${plan.records} record${plan.records === 1 ? '' : 's'})`
+  button.setAttribute('aria-label', button.getAttribute('aria-label').replace(/^(Confirm withdraw[^:]*|Withdraw)/, button.textContent))
+  status.textContent = prefix + planText(plan, target)
+}
+
+async function deleteRecords(plan) {
+  const writes = (list) => ({
+    repo: state.did,
+    writes: list.map((d) => ({ $type: 'com.atproto.repo.applyWrites#delete', collection: d.collection, rkey: d.rkey })),
+  })
+  // Current records in one commit: all or none. Version-1 records need a
+  // permission the fine-grained sign-in does not hold, so they go in a
+  // second commit whose failure leaves the first intact.
+  const current = plan.deletes.filter((d) => d.version !== 1)
+  const legacy = plan.deletes.filter((d) => d.version === 1)
+  if (current.length) await xrpc('com.atproto.repo.applyWrites', { body: writes(current) })
+  if (legacy.length) {
+    try {
+      await xrpc('com.atproto.repo.applyWrites', { body: writes(legacy) })
+    } catch (e) {
+      return { legacyError: e, legacy }
+    }
+  }
+  return { legacyError: null, legacy }
+}
+
+/** Withdraw (R2W-01, R2W-02, R2W-06c). The first click reads the account
+ * again and shows what will be deleted, with the real number of records;
+ * the second, a deliberate click, reads it again and deletes exactly that,
+ * or shows the new plan if it changed in between. Then it reads the account
+ * once more to confirm that nothing for the target is left. */
+async function withdrawClick(target, button, status, event) {
+  if (state.signing) return
+  if (button.dataset.confirm === 'yes' && !guard.allows(event, Number(button.dataset.shownAt))) {
+    status.textContent = GUARD_TEXT
     return
   }
   button.disabled = true
+  status.textContent = 'Checking your records…'
+  let plan
   try {
-    await xrpc('com.atproto.repo.applyWrites', {
-      body: withdrawBody(state.did, entry.rkey, { consentExists: Boolean(entry.consent) }),
-    })
-    state.others = state.others.filter((x) => x !== entry)
-    const msg =
-      'Consent withdrawn: the records were deleted, and your server then frees an uploaded file. Datasets that ' +
-      're-check consent drop the video; copies made before may persist.'
-    notice(msg, 'ok')
-    log(msg, 'ok')
+    await loadContributions()
+    plan = withdrawalPlan(state.index, target)
   } catch (e) {
-    notice(`Withdrawing failed — ${e.message}`, 'error')
-    log(`Withdrawing failed — ${e.message}`, 'bad')
+    status.textContent = `Couldn’t read your records (${e.message}). Nothing was deleted; try again.`
+    button.disabled = false
+    return
   }
-  renderOthers()
-  update()
+  if (!plan.records) {
+    notice('Nothing to withdraw: those records are no longer in your account.', 'ok')
+    renderAll()
+    return
+  }
+  const shown = plans.get(button)
+  if (button.dataset.confirm !== 'yes' || !shown || !samePlan(plan, shown)) {
+    const prefix = button.dataset.confirm === 'yes' ? 'What would be deleted changed since you clicked. ' : ''
+    showPlan(button, status, plan, target, prefix)
+    button.disabled = false
+    return
+  }
+  let msg
+  let kind = 'ok'
+  try {
+    const { legacyError, legacy } = await deleteRecords(plan)
+    let left = null
+    try {
+      await loadContributions()
+      left = withdrawalPlan(state.index, target).records
+    } catch {
+      /* the deletion went through; the check below is best effort */
+    }
+    const deleted = plan.records - (legacyError ? legacy.length : 0)
+    msg =
+      `Consent withdrawn: ${deleted} consentvid record${deleted === 1 ? ' was' : 's were'} deleted` +
+      `${target.post ? '; your Bluesky post is unchanged' : ''}. Datasets that re-check consent drop the video; ` +
+      'copies made before may persist. Your server deletes an uploaded file unless another record in your account uses it.'
+    if (legacyError) {
+      kind = 'error'
+      const why =
+        `${legacy.length} record${legacy.length === 1 ? '' : 's'} in the older format could not be deleted ` +
+        `(${legacyError.message}); they stay public. Sign out and in again (the page now asks for ` +
+        'permission to delete them), or delete them with the command-line tool ' +
+        `(consentvid revoke <uri>): ${legacy.map((d) => d.uri).join(', ')}`
+      msg = deleted ? `${msg} ${why}` : `Withdrawing failed — ${why}`
+    } else if (left) {
+      kind = 'error'
+      msg += ` But ${left} record${left === 1 ? ' is' : 's are'} still listed for it in your account; withdraw again.`
+    }
+  } catch (e) {
+    msg = `Withdrawing failed — ${e.message}. Nothing was deleted.`
+    kind = 'error'
+  }
+  notice(msg, kind)
+  log(msg, kind === 'ok' ? 'ok' : 'bad')
+  renderAll()
 }
 
-async function signSelected() {
-  const terms = readTerms()
-  const details = readVideoDetails()
-  $('sign').disabled = true
-  $('log').replaceChildren()
-  const posts = state.posts.filter((p) => state.selected.has(p.uri))
-  for (const post of posts) {
-    try {
-      await contributeOne(post, terms, details)
-    } catch (e) {
-      log(`“${(post.value.text || '').trim().slice(0, 40) || post.uri}”: not signed — ${e.message}`, 'bad')
-    }
-  }
-  for (const f of readyFiles()) {
-    try {
-      await contributeFile(f, terms, details)
-    } catch (e) {
-      setFile(f, `Not uploaded: ${e.message}.`)
-      log(`“${cleanLine(f.title) || 'upload'}”: not uploaded — ${e.message}`, 'bad')
-    }
-  }
-  state.files = state.files.filter((f) => !f.done)
+function renderAll() {
   renderPosts()
   renderOthers()
   renderFiles()
   update()
 }
 
-async function withdraw(post, contribution, button) {
-  if (button.dataset.confirm !== 'yes') {
-    button.dataset.confirm = 'yes'
-    button.textContent = 'Confirm withdraw'
-    button.setAttribute('aria-label', button.getAttribute('aria-label').replace(/^Withdraw/, 'Confirm withdraw'))
+// A video refused for metadata the page cannot remove. The user may publish
+// that one video unchanged, by asking for it explicitly, for the next run only.
+class MetadataError extends Error {
+  constructor(message, key) {
+    super(message)
+    this.key = key
+  }
+}
+
+function overrideButton(key, name) {
+  return el(
+    'button',
+    {
+      class: 'btn ghost small',
+      type: 'button',
+      onclick: (e) => {
+        state.keepMetadata.add(key)
+        e.currentTarget.replaceWith(el('span', { class: 'muted' }, ' Will be published unchanged when you sign again.'))
+      },
+    },
+    `Publish “${name}” unchanged anyway (its metadata becomes public and is copied into datasets; not recommended)`,
+  )
+}
+
+function logFailure(text, e, key, name) {
+  log(text, 'bad')
+  if (e instanceof MetadataError) $('log').lastElementChild.append(' ', overrideButton(key, name))
+}
+
+// While a run is in flight, nothing that is signed can change (R2W-06b):
+// the terms, titles, selection, files and every Withdraw button are
+// disabled. (Rows rendered meanwhile are created disabled.)
+function lockInputs(on) {
+  const controls = document.querySelectorAll(
+    '#terms input, #terms select, #posts input, #files input, #files button, #file, #more, #others button, #records button',
+  )
+  for (const c of controls) {
+    if (on && !c.disabled) {
+      c.disabled = true
+      c.dataset.locked = '1'
+    } else if (!on && c.dataset.locked) {
+      c.disabled = false
+      delete c.dataset.locked
+    }
+  }
+  $('drop').classList.toggle('locked', on)
+}
+
+async function signSelected(event) {
+  if (state.signing) return
+  if (!guard.allows(event)) {
+    $('sign-note').textContent = GUARD_TEXT
     return
   }
-  button.disabled = true
-  try {
-    await xrpc('com.atproto.repo.applyWrites', {
-      body: withdrawBody(state.did, contribution.rkey, { consentExists: Boolean(contribution.consent) }),
-    })
-    state.contributions.delete(post.uri)
-    // Only the consentvid records are deleted (withdrawBody); the post is untouched.
-    const deleted = contribution.consent ? 'both consentvid records were deleted' : 'the consentvid video record was deleted'
-    const msg =
-      `Consent withdrawn: ${deleted}; your Bluesky post is unchanged. Datasets that re-check consent drop the ` +
-      'video; copies made before may persist.'
-    notice(msg, 'ok')
-    log(msg, 'ok')
-  } catch (e) {
-    notice(`Withdrawing failed — ${e.message}`, 'error')
-    log(`Withdrawing failed — ${e.message}`, 'bad')
-  }
-  renderPosts()
+  $('sign-note').textContent = ''
+  // What is signed is what the summary shows now: terms, selection and
+  // titles are read once, here, and the inputs are locked until the end.
+  const terms = readTerms()
+  const details = readVideoDetails()
+  const posts = state.posts.filter((p) => state.selected.has(p.uri)).map((post) => ({ post, title: cleanLine(postTitle(post)) }))
+  const files = readyFiles().map((f) => ({ f, title: cleanLine(f.title) }))
+  state.signing = true
+  lockInputs(true)
   update()
+  $('log').replaceChildren()
+  try {
+    // Another tab or the CLI may have signed since the page loaded.
+    await loadContributions()
+    for (const { post, title } of posts) {
+      try {
+        await contributeOne(post, title, terms, details)
+      } catch (e) {
+        const name = postLabel(post).slice(0, 40)
+        logFailure(`“${name}”: not signed — ${e.message}.`, e, post.uri, name)
+      }
+    }
+    for (const { f, title } of files) {
+      try {
+        await contributeFile(f, title, terms, details)
+      } catch (e) {
+        setFile(f, `Not uploaded: ${e.message}.`)
+        const name = title || 'upload'
+        logFailure(`“${name}”: not uploaded — ${e.message}.`, e, f.id, name)
+      }
+    }
+    await loadContributions().catch(() => {})
+  } catch (e) {
+    log(`Nothing was signed: ${e.message}.`, 'bad')
+  } finally {
+    // An "unchanged anyway" choice covers one run only.
+    state.keepMetadata.clear()
+    state.signing = false
+    lockInputs(false)
+  }
+  state.files = state.files.filter((f) => !f.done)
+  renderAll()
 }
 
 // ----------------------------------------------------------------- main ----
@@ -828,15 +1134,25 @@ async function main() {
   try {
     result = await state.client.init()
   } catch (e) {
-    notice(`Sign-in did not complete: ${e.message}`, 'error')
+    notice(callbackErrorText(e), 'error')
   }
+  let expectedDid = null
   if (result && result.state) {
     try {
       const saved = JSON.parse(result.state)
       if (saved && saved.post && !state.deepLink) state.deepLink = parsePostParam(saved.post)
+      if (saved && typeof saved.did === 'string') expectedDid = saved.did
     } catch {
       /* not ours */
     }
+  }
+  // The account that signed in must be the one whose handle was typed.
+  if (result && result.state && expectedDid !== result.session.did) {
+    state.signingOut = true
+    await result.session.signOut().catch(() => {})
+    state.signingOut = false
+    result = null
+    notice('You approved a different account than the handle you typed, so you were signed out. Sign in again.', 'error')
   }
   if (state.deepLink && !postParam) {
     history.replaceState(null, '', `${location.pathname}?post=${encodeURIComponent(state.deepLink.uri)}`)
@@ -850,7 +1166,7 @@ async function main() {
     }
     $('signin-form').addEventListener('submit', async (e) => {
       e.preventDefault()
-      const handle = $('handle').value.trim().replace(/^@/, '')
+      const handle = str($('handle').value).trim().replace(/^@/, '')
       if (!handle) return
       notice('Redirecting to your server…')
       try {
@@ -878,13 +1194,28 @@ async function main() {
     })
     .catch(() => {})
   $('signout').hidden = false
+  $('signout').title = 'You stay signed in on this browser until you sign out.'
   $('signout').addEventListener('click', async () => {
+    state.signingOut = true
     try {
       await state.session.signOut()
     } finally {
       location.assign(location.pathname)
     }
   })
+
+  // Say so when the session holds the broad permission (the user agreed to it).
+  state.session
+    .getTokenInfo(false)
+    .then((info) => {
+      if (str(info && info.scope).split(' ').includes('transition:generic')) {
+        $('scope-note').textContent =
+          'You signed in with the broader permission (transition:generic). This page still writes only ' +
+          'org.consentvid.* records; sign out when you are done.'
+        $('scope-note').hidden = false
+      }
+    })
+    .catch(() => {})
 
   try {
     notice('Loading your account…')
@@ -894,7 +1225,7 @@ async function main() {
     }
     await loadPosts(POST_PAGES_FIRST)
     await loadDeepLinkedPost()
-    if (!$('notice').classList.contains('error')) notice('')
+    if (!$('notice').classList.contains('error')) notice(state.deepLinkNote || '')
   } catch (e) {
     notice(
       `Couldn't read your account (${e.message}). Nothing can be signed until it can be checked; reload to retry.`,

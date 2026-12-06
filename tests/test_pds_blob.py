@@ -206,7 +206,7 @@ def test_resync_url_must_be_this_repos_blob():
 def test_resync_deactivated_account_is_unavailable():
     from consentvid.errors import RepoUnavailable
 
-    item, fetch = _item_and_fetch()
+    item, _fetch = _item_and_fetch()
 
     def gone(at):
         raise RepoUnavailable(ALICE, "deactivated")
@@ -316,9 +316,23 @@ def test_revoke_warns_when_another_record_keeps_the_blob(fake_client, tmp_path, 
     assert _run_pds(fake_client, tmp_path, monkeypatch).exit_code == 0
     assert _run_pds(fake_client, tmp_path, monkeypatch, "clip.mp4", "--allow-duplicate").exit_code == 0
     rkeys = sorted({k for (c, k) in fake_client.repo.records})
-    r = run("revoke", f"at://{ALICE}/{V2}/{rkeys[0]}", "-y")
+    r = run("revoke", f"at://{ALICE}/{V2}/{rkeys[0]}", "-y", "--only-this-record")
     assert r.exit_code == 0, r.output
     assert "keeps the video blob" in r.output
+
+
+def test_revoke_withdraws_every_registration_of_the_blob(fake_client, tmp_path, monkeypatch):
+    """V-01: by default the duplicate registration goes too, so the PDS frees the blob."""
+    from test_cli import run
+
+    _uploader(fake_client)
+    assert _run_pds(fake_client, tmp_path, monkeypatch).exit_code == 0
+    assert _run_pds(fake_client, tmp_path, monkeypatch, "clip.mp4", "--allow-duplicate").exit_code == 0
+    rkeys = sorted({k for (c, k) in fake_client.repo.records})
+    r = run("revoke", f"at://{ALICE}/{V2}/{rkeys[0]}", "-y")
+    assert r.exit_code == 0, r.output
+    assert not fake_client.repo.records and "another registration of the same video bytes" in r.output
+    assert "deletes the video blob" in r.output
 
 
 def test_api_contribute_to_pds(fake_client, tmp_path, monkeypatch):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import math
 import re
 import socket
 import threading
@@ -106,7 +107,7 @@ def is_ldh_host(host) -> bool:
     if not isinstance(host, str) or not host.isascii():
         return False
     h = host.lower()
-    h = h[:-1] if h.endswith(".") else h
+    h = h.removesuffix(".")
     return bool(h) and len(h) <= 253 and all(_LDH_LABEL_RE.fullmatch(lab) for lab in h.split("."))
 
 
@@ -116,10 +117,18 @@ def check_public_host(host: str | None, *, resolve: bool = False) -> None:
     Refuses IP literals in every spelling a URL parser or ``inet_aton``
     accepts (127.1, 0x7f.0.0.1, 2130706433, [::1]), names whose last label is
     numeric (WHATWG "ends in a number": parsed as IPv4), localhost and
-    private-use suffixes. With ``resolve=True`` the name is also looked up and
-    refused if ANY address it resolves to is not globally routable. A failed
-    lookup is ignored (the request fails anyway). Residual: DNS rebinding
-    between this check and the connection is not prevented."""
+    private-use suffixes. With ``resolve=True`` the name is also looked up
+    (:func:`public_addresses`): refused if ANY address is not public, and
+    the lookup's own error (an OSError) is raised when it fails, so nothing
+    is contacted unchecked."""
+    h = _checked_host_name(host)
+    if resolve:
+        public_addresses(h)
+
+
+def _checked_host_name(host) -> str:
+    """``host`` lowercased without a trailing dot, if it is a public DNS
+    name by syntax (see check_public_host); else ValueError."""
     if not host or not isinstance(host, str):
         raise ValueError("no host")
     h = host.lower().rstrip(".")
@@ -143,19 +152,113 @@ def check_public_host(host: str | None, *, resolve: bool = False) -> None:
         raise ValueError(f"non-public host: {host}")
     if any(ch in h for ch in "[]%/\\@ ") or has_control_or_space(h) or not is_ldh_host(host):
         raise ValueError(f"malformed host: {host!r}")
-    if resolve:
+    return h
+
+
+# IPv6 ranges that ipaddress calls global (on some Python versions) but that
+# embed or reach an IPv4 address (so a private one can hide inside), are not
+# one host at all, or are not public: NAT64 (RFC 6052, RFC 8215),
+# IPv4-compatible, IPv4-mapped and IPv4-translated (RFC 2765 SIIT), 6to4,
+# Teredo, and the deprecated site-local fec0::/10 (RFC 3879).
+_NON_HOST_V6_NETS = tuple(
+    ipaddress.ip_network(n)
+    for n in (
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
+        "::/96",
+        "::ffff:0:0/96",
+        "::ffff:0:0:0/96",
+        "2002::/16",
+        "2001::/32",
+        "fec0::/10",
+    )
+)
+# Public IPv6 unicast is allocated from 2000::/3 only (RFC 4291, IANA);
+# anything else is refused before the exclusions above apply.
+_GLOBAL_UNICAST_V6 = ipaddress.ip_network("2000::/3")
+
+
+def is_public_address(addr) -> bool:
+    """Is ``addr`` (an IP address string) a public unicast host address?"""
+    try:
+        ip = ipaddress.ip_address(str(addr).split("%", 1)[0])
+    except ValueError:
+        return False
+    if not ip.is_global or ip.is_multicast:
+        return False
+    if ip.version == 4:
+        return True
+    return ip in _GLOBAL_UNICAST_V6 and not any(ip in net for net in _NON_HOST_V6_NETS)
+
+
+# Addresses a host name was checked at, reused by the connection that
+# follows (identity's network backend) so the name is not looked up again
+# between the check and the connect (DNS rebinding).
+PIN_TTL = 300.0
+# socket.getaddrinfo has no timeout of its own (a hostile authoritative DNS
+# server could hold a lookup for the resolver's full retry schedule):
+# lookups run in a helper thread and are given up after this many seconds.
+DNS_TIMEOUT = 15.0
+_pins: dict[str, tuple[float, tuple[str, ...]]] = {}
+_pins_lock = threading.Lock()
+
+
+def _getaddrinfo(host: str, timeout: float) -> list:
+    """socket.getaddrinfo(host, 443) within ``timeout`` seconds; TimeoutError
+    (an OSError, so callers treat it as a failed lookup) past it. The lookup
+    thread is a daemon and finishes on its own."""
+    box: dict = {}
+
+    def run() -> None:
         try:
-            infos = socket.getaddrinfo(h, 443, type=socket.SOCK_STREAM)
-        except (OSError, UnicodeError, ValueError):
-            return
-        for info in infos:
-            addr = info[4][0]
-            try:
-                ip = ipaddress.ip_address(str(addr).split("%", 1)[0])
-            except ValueError:
-                raise ValueError(f"{host} resolves to an unparseable address {addr!r}") from None
-            if not ip.is_global:
-                raise ValueError(f"{host} resolves to a non-public address {addr}")
+            box["infos"] = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+        except BaseException as e:  # noqa: BLE001 — handed to the caller
+            box["error"] = e
+
+    t = threading.Thread(target=run, name="consentvid-dns", daemon=True)
+    t.start()
+    t.join(max(0.0, timeout))
+    if t.is_alive():
+        raise TimeoutError(f"DNS lookup of {host} took longer than {timeout:.0f}s")
+    if "error" in box:
+        raise box["error"]
+    return box["infos"]
+
+
+def public_addresses(host: str, *, timeout: float | None = None) -> tuple[str, ...]:
+    """The addresses of the public host name ``host``, every one checked
+    with is_public_address, in resolver order. A lookup within PIN_TTL
+    returns the same (pinned) answer. Raises ValueError for a non-public
+    name or address, and the resolver's OSError when the lookup fails or
+    takes longer than ``timeout`` (default DNS_TIMEOUT) seconds."""
+    import time
+
+    h = _checked_host_name(host)
+    with _pins_lock:
+        hit = _pins.get(h)
+    if hit is not None and time.monotonic() - hit[0] <= PIN_TTL:
+        return hit[1]
+    try:
+        infos = _getaddrinfo(h, DNS_TIMEOUT if timeout is None else min(timeout, DNS_TIMEOUT))
+    except (UnicodeError, ValueError) as e:
+        raise ValueError(f"cannot look up {host!r}: {e}") from None
+    addrs: list[str] = []
+    for info in infos:
+        addr = str(info[4][0])
+        if not is_public_address(addr):
+            raise ValueError(f"{host} resolves to a non-public address {addr}")
+        if addr not in addrs:
+            addrs.append(addr)
+    if not addrs:
+        raise socket.gaierror(socket.EAI_NONAME, f"no addresses for {host}")
+    with _pins_lock:
+        _pins[h] = (time.monotonic(), tuple(addrs))
+    return tuple(addrs)
+
+
+def clear_address_pins() -> None:
+    with _pins_lock:
+        _pins.clear()
 
 
 def url_host_port_error(value: str) -> str | None:
@@ -318,6 +421,23 @@ def _uvarint(n: int) -> bytes:
             return bytes(out)
 
 
+def is_record_cid(s) -> bool:
+    """Is ``s`` the CID of a repo record: CIDv1, dag-cbor, sha2-256?"""
+    import libipld
+
+    if not isinstance(s, str):
+        return False
+    try:
+        info = libipld.decode_cid(s)
+    except Exception:  # noqa: BLE001 — libipld raises various errors for non-CIDs
+        return False
+    h = info.get("hash") or {}
+    return (
+        info.get("version") == 1 and info.get("codec") == 0x71
+        and h.get("code") == 0x12 and len(h.get("digest") or b"") == 32
+    )
+
+
 def _cid_link_bytes(cid: str) -> bytes:
     """Binary form of a CIDv1 string (what DAG-CBOR tag 42 carries, minus the
     0x00 multibase prefix that libipld adds)."""
@@ -449,13 +569,55 @@ def hash_file(path: Path) -> str:
     return f"sha256-{h.hexdigest()}"
 
 
+def _bytes_json(value: bytes) -> dict:
+    """atproto JSON for bytes from a decoded DAG-CBOR value: a CID link
+    ({"$link": ...}) when the bytes parse as a CID (libipld decodes tag-42
+    links to bytes, and encodes such bytes back as links), else
+    {"$bytes": unpadded base64}."""
+    import base64
+
+    import libipld
+
+    raw = bytes(value)
+    try:
+        return {"$link": libipld.encode_cid(raw)}
+    except Exception:  # noqa: BLE001 — not a CID: plain bytes
+        return {"$bytes": base64.b64encode(raw).decode("ascii").rstrip("=")}
+
+
+def cbor_to_json(value):
+    """A decoded DAG-CBOR record value (a verified read) as atproto JSON
+    (CID links and bytes per _bytes_json). Raises TypeError for anything
+    JSON can't carry (a non-string map key, a non-finite float, another
+    type) instead of guessing."""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise TypeError(f"map key {k!r} is not a string")
+            out[k] = cbor_to_json(v)
+        return out
+    if isinstance(value, list):
+        return [cbor_to_json(v) for v in value]
+    if isinstance(value, (bytes, bytearray)):
+        return _bytes_json(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise TypeError(f"non-finite float {value!r}")
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    raise TypeError(f"unexpected {type(value).__name__} in a record")
+
+
 def to_dict(value):
     """Recursively coerce an atproto SDK record value to plain JSON types.
 
     The SDK returns Pydantic models for known lexicons and DotDict wrappers for
     unknown ones. DotDict.__getattr__ returns None for missing keys, so a
-    hasattr() check for model_dump lies — check callable instead.
+    hasattr() check for model_dump lies — check callable instead. Bytes
+    (from a decoded DAG-CBOR value) become {"$link": ...} or {"$bytes": ...}.
     """
+    if isinstance(value, (bytes, bytearray)):
+        return _bytes_json(value)
     mdump = getattr(value, "model_dump", None)
     if callable(mdump):
         return mdump(by_alias=True, exclude_none=True)

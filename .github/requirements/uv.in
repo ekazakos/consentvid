@@ -1,0 +1,3 @@
+# The uv used in CI, installed with hash checking (uv.txt is generated from
+# this file; see the comment at its top). Dependabot keeps it current.
+uv

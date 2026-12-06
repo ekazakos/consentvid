@@ -7,63 +7,164 @@ on:
       - 'web/**'
       - 'app/**'
       - 'src/consentvid/schemas/**'
+      - 'tests/fixtures/web_app_vectors.json'
+      - '.github/check_dataset.py'
+      - '.github/check_disputed.py'
       - '.github/workflows/deploy-pages.yml'
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+# Nothing by default; each job asks for what it needs.
+permissions: {}
 
+# One deployment at a time, and never cancel one that is running: a cancelled
+# deploy can leave the site half-published.
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  deploy:
+  # Runs all third-party code (npm packages, esbuild) and holds no deploy
+  # rights. Its only output is web/app/app.js: whatever else it does to its
+  # own copy of web/ is thrown away, because `assemble` builds the site from
+  # git. (A compromised *bundled* dependency still ends up in app.js; the
+  # lockfile and the 7-day cooldown are the defence there.)
+  build:
+    name: Build the consent web app
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       # Actions pinned to full commit SHAs (tags are mutable); Dependabot
       # (.github/dependabot.yml) proposes updates.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Refuse to publish a sample manifest that leaks local paths
-        run: python3 .github/check_dataset.py web/dataset.json
-      # The consent web app (web/app/): bundled from app/ with the exact
-      # dependency versions in app/package-lock.json. --ignore-scripts: no
-      # dependency install scripts run in the deploy job.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
-      - name: Build the consent web app
+          node-version: 26.14.0
+          # No dependency cache in the job that builds the site: a cache is
+          # shared state that other workflow runs can write.
+          package-manager-cache: false
+      # The 7-day cooldown, enforced: npm ci installs the lockfile as it is
+      # (min-release-age only filters new resolutions). Runs before any
+      # third-party code; Node standard library only.
+      - name: Refuse locked versions younger than 7 days
+        run: node .github/check_lock_age.mjs app/package-lock.json 7
+      # Bundled from app/ with the exact dependency versions in
+      # app/package-lock.json; no install scripts run.
+      - name: Test and build
         working-directory: app
         run: |
           npm ci --ignore-scripts
           npm test
           npm run build
           test -s ../web/app/app.js
-      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-js
+          path: web/app/app.js
+          if-no-files-found: error
+          retention-days: 1
+
+  # Runs no third-party code: a fresh checkout of web/ exactly as in git,
+  # plus the one built file. Nothing else can reach the published site.
+  assemble:
+    name: Assemble the site from git
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      app-sha256: ${{ steps.hash.outputs.app_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refuse to publish a sample manifest that leaks local paths
+        run: python3 .github/check_dataset.py web/dataset.json
+      - name: Refuse to publish a malformed dispute list
+        run: python3 .github/check_disputed.py web/disputed.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app-js
+          path: ${{ runner.temp }}/app-js
+      - name: Add the bundle; refuse symlinks and anything not in git
+        id: hash
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/app-js/app.js"
+          test -f "$src" && test ! -L "$src" && test -s "$src"
+          [ "$(find "$RUNNER_TEMP/app-js" -mindepth 1 | wc -l)" -eq 1 ] || { echo "::error::the build artifact holds more than app.js"; exit 1; }
+          cp "$src" web/app/app.js
+          links=$(find web -type l)
+          if [ -n "$links" ]; then echo "::error::symlinks in web/:"; echo "$links"; exit 1; fi
+          expected=$( { git ls-files web; echo web/app/app.js; } | sort)
+          actual=$(find web -type f | sort)
+          if [ "$expected" != "$actual" ]; then echo "::error::web/ differs from git plus app.js"; diff <(echo "$expected") <(echo "$actual") || true; exit 1; fi
+          sum=$(sha256sum web/app/app.js | cut -d' ' -f1)
+          echo "app_sha256=$sum" >> "$GITHUB_OUTPUT"
+          echo "web/app/app.js sha256: \`$sum\`" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: web
+          include-hidden-files: true  # web/.well-known/security.txt
+
+  # Runs only GitHub's own deploy action. The only job with deploy rights.
+  deploy:
+    name: Deploy
+    needs: assemble
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write     # deploy to GitHub Pages
+      id-token: write  # OIDC token deploy-pages uses to prove where the deployment comes from
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
-      - name: Check the dataset.json that is actually being served
+
+  # Checks what the CDN actually serves: every file in git, byte for byte,
+  # and app.js against the assembled hash. No write rights, no third-party code.
+  verify:
+    name: Check the served site
+    needs: [assemble, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The served site is git's web/ plus this run's app.js
         env:
-          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          PAGE_URL: ${{ needs.deploy.outputs.page_url }}
+          APP_SHA256: ${{ needs.assemble.outputs.app-sha256 }}
         run: |
           set -euo pipefail
+          base="${PAGE_URL%/}"
+          check() {  # one pass over the whole site; prints what differs
+            local n=$1 bad=0 f url
+            while IFS= read -r f; do
+              url="$base/${f#web/}"
+              if ! curl -fsSL "$url?run=${GITHUB_RUN_ID}-$n" -o "$RUNNER_TEMP/served" \
+                 || ! cmp -s "$f" "$RUNNER_TEMP/served"; then echo "differs: $f"; bad=1; fi
+            done < <(git ls-files web)
+            curl -fsSL "$base/app/app.js?run=${GITHUB_RUN_ID}-$n" -o "$RUNNER_TEMP/served-app.js" \
+              && echo "${APP_SHA256}  $RUNNER_TEMP/served-app.js" | sha256sum -c --status \
+              || { echo "differs: web/app/app.js"; bad=1; }
+            return $bad
+          }
           # The Pages CDN can serve the previous version for a few minutes.
           for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            if curl -fsSL "${PAGE_URL%/}/dataset.json?run=${GITHUB_RUN_ID}-${attempt}" -o deployed.json \
-               && python3 .github/check_dataset.py deployed.json; then
-              exit 0
-            fi
+            if check "$attempt"; then exit 0; fi
             sleep 30
           done
-          echo "::error::the deployed dataset.json still fails the check"
+          echo "::error::the served site does not match git plus this run's build"
           exit 1

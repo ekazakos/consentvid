@@ -10,9 +10,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import time
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import click
@@ -36,6 +37,7 @@ from consentvid._core import (
 )
 from consentvid.errors import ConfigError, ConsentVidError
 from consentvid.errors import UsageError as _UsageError
+from consentvid.paths import refuse_existing, write_output
 from consentvid.records import (
     CONSENT_NSIDS,
     RECORD_NSIDS,
@@ -73,7 +75,10 @@ from consentvid.vocab import (
 
 
 def _click_reporter(level: str, message: str) -> None:
-    """Print the core's progress messages the way the CLI always has."""
+    """Print the core's progress messages the way the CLI always has. Some
+    carry strings from a PDS or a manifest: every message is made safe to
+    print here, whatever its caller did."""
+    message = _safe_lines(message)
     if level == "warning":
         click.secho(f"warning: {message}", fg="yellow", err=True)
     elif level == "success":
@@ -96,19 +101,6 @@ class _CLI(click.Group):
             raise click.ClickException(_safe_lines(str(e))) from e
         except AtProtocolError as e:
             raise click.ClickException(_xrpc_message(e)) from e
-
-
-def _confirm_strict_validation(validate) -> None:
-    """--validate would be refused by the PDS only after the bytes are
-    uploaded: say so first, and go on only if the user insists."""
-    if _validate_flag(validate) is not True:
-        return
-    _warn(
-        "--validate (or CONSENTVID_VALIDATE) will likely be rejected by your PDS after the upload "
-        "('Unknown lexicon type': no PDS resolves third-party lexicons yet); the bytes would then be cleaned up"
-    )
-    if not _interactive() or not click.confirm("Continue with strict PDS validation?", default=False):
-        raise ConsentVidError("not uploading: drop --validate / unset CONSENTVID_VALIDATE")
 
 
 _TERM_PROMPTS = (
@@ -357,11 +349,13 @@ def _validate_option(f):
 def _print_consent(uri, cid, record, replaced=False):
     from consentvid.policy import describe_terms
 
+    # The URI and CID come back from the PDS (createRecord / applyWrites):
+    # server text, escaped like any other (R2C-06b).
     click.secho(("Replaced" if replaced else "Created") + " consent receipt:", fg="green")
-    click.echo(f"  uri:   {uri}")
-    click.echo(f"  cid:   {cid}")
+    click.echo(f"  uri:   {_safe(uri)}")
+    click.echo(f"  cid:   {_safe(cid)}")
     click.echo(f"  terms: {describe_terms(record)}")
-    click.echo("  Withdraw any time with: consentvid revoke " + uri)
+    click.echo("  Withdraw any time with: consentvid revoke " + _safe(uri))
 
 
 # ---------------------------------------------------------------- CLI --------
@@ -387,13 +381,10 @@ def login():
     pw = os.environ.get("CONSENTVID_APP_PASSWORD") or click.prompt(
         "App password (bsky.app/settings/app-passwords)", hide_input=True
     )
-    # A new login replaces the cached session: end the old one on its server
-    # first, or it stays live with nothing left to end it (R3-13).
-    if _core._end_cached_session():
-        click.echo("Ended the previous session.")
-    _core.SESSION_PATH.unlink(missing_ok=True)
-    client = _core._session_client(handle, pw)
-    click.echo(f"Logged in as {_safe(client.me.handle)} ({client.me.did})")
+    # Signs in first, then ends the session it replaces on that session's
+    # server (R3-13): a mistyped password leaves you logged in (R2C-06e).
+    client = _core._login_replacing_session(handle, pw)
+    click.echo(f"Logged in as {_safe(client.me.handle)} ({_safe(client.me.did)})")
 
 
 @main.command()
@@ -496,8 +487,8 @@ def register_video(video_path, validate, **video_opts):
     _confirm_strict_validation(validate)
     video = _session().register_video(video_path, validate=validate, **_api_video_opts(video_opts))
     click.secho("Created video record:", fg="green")
-    click.echo(f"  uri:  {video.uri}\n  cid:  {video.cid}\n  hash: {video.content_hash}")
-    click.echo(f"Next: consentvid attach-consent {video.uri} --attest-authorship --attest-adult ...")
+    click.echo(f"  uri:  {_safe(video.uri)}\n  cid:  {_safe(video.cid)}\n  hash: {_safe(video.content_hash)}")
+    click.echo(f"Next: consentvid attach-consent {_safe(video.uri)} --attest-authorship --attest-adult ...")
 
 
 @main.command("attach-consent")
@@ -563,7 +554,7 @@ def contribute(video_path, from_post, validate, **opts):
     else:
         c = session.contribute(video_path, api_terms, validate=validate, **_api_video_opts(opts))
     click.secho("Created video record:", fg="green")
-    click.echo(f"  uri:  {c.video_uri}\n  hash: {c.content_hash}")
+    click.echo(f"  uri:  {_safe(c.video_uri)}\n  hash: {_safe(c.content_hash)}")
     _print_consent(c.consent_uri, c.consent_cid, c.consent)
 
 
@@ -609,20 +600,32 @@ def list_records(what, as_json):
         click.echo("Nothing registered yet. Try: consentvid contribute --help")
 
 
-def _show_revoke_plan(video: dict, linked: list, delete_bytes: bool) -> None:
-    ref = video.get("storageRef", {})
-    click.echo(f"Video {_safe(repr(video.get('title')))} ({_safe(ref.get('kind'))}: {_safe(ref.get('value'))})")
-    click.echo(f"  {len(linked)} consent receipt(s) will be deleted with it, in one commit.")
-    if delete_bytes:
-        click.echo("  The stored bytes will be deleted too.")
+def _show_revoke_plan(plan) -> None:
+    """What a revoke deletes, including your other registrations of the
+    same video bytes (withdrawn too unless --only-this-record)."""
+    if plan.kind == "video":
+        ref = plan.video.get("storageRef", {})
+        click.echo(
+            f"Video {_safe(repr(plan.video.get('title')))} ({_safe(ref.get('kind'))}: {_safe(ref.get('value'))})"
+        )
+        click.echo(f"  {len(plan.consents)} consent receipt(s) will be deleted with it, in one commit.")
+        for other in plan.others:
+            click.echo(f"  Also deleted (another registration of the same video bytes): {_safe(other)}")
+        if plan.delete_bytes:
+            click.echo("  The stored bytes will be deleted too.")
+    elif len(plan.consents) > 1:
+        click.echo(f"Consent {_safe(plan.uri)}, and your other consents for the same video bytes:")
+        for other in plan.consents[1:]:
+            click.echo(f"  {_safe(other)}")
 
 
 def _confirm_revoke(plan) -> bool:
     """The CLI's confirmation for a revoke plan (click.Abort on no)."""
+    _show_revoke_plan(plan)
     if plan.kind == "consent":
-        click.confirm(f"Withdraw consent {plan.uri}?", abort=True)
+        click.confirm("Withdraw these consents?" if len(plan.consents) > 1 else f"Withdraw consent {plan.uri}?",
+                      abort=True)
         return True
-    _show_revoke_plan(plan.video, plan.consents, plan.delete_bytes)
     click.confirm("Proceed?", abort=True)
     return True
 
@@ -633,10 +636,21 @@ def _confirm_revoke(plan) -> bool:
     "--delete-bytes", is_flag=True, help="Also delete the video bytes from R2/PeerTube or unpin from IPFS."
 )
 @click.option("--all", "all_for_video", is_flag=True, hidden=True, help="Deprecated: no effect.")
+@click.option(
+    "--only-this-record",
+    is_flag=True,
+    help="Withdraw only the record named. By default your other video records of the same bytes "
+    "(same contentHash, either record version) are withdrawn too.",
+)
 @click.option("-y", "--yes", is_flag=True, help="Don't ask for confirmation.")
-def revoke(uri, delete_bytes, all_for_video, yes):
+def revoke(uri, delete_bytes, all_for_video, only_this_record, yes):
     """Withdraw consent: delete a consent receipt, or a video together with all
     its consents (one atomic commit).
+
+    Revocation is per record: your other registrations of the same video
+    bytes are withdrawn with it (the same kind: their consents, or their
+    video records and consents), unless --only-this-record. Revoking only a
+    consent leaves the video record and its bytes public.
 
     Datasets learn about it when they run `consentvid resync`, and the AppView
     sees the deletion on the firehose immediately.
@@ -652,18 +666,18 @@ def revoke(uri, delete_bytes, all_for_video, yes):
         raise click.UsageError("--delete-bytes applies when revoking a video URI")
     if all_for_video:
         _warn("--all is deprecated and has no effect: a video has at most one consent")
-    if not yes:
-        # A plain video revoke shows its plan before asking; with --yes the
-        # plan is still shown, as before.
-        _session().revoke(uri, delete_bytes=delete_bytes, confirm=_confirm_revoke)
-    else:
+    def show(plan) -> bool:
+        _show_revoke_plan(plan)
+        return True
 
-        def show(plan) -> bool:
-            if plan.kind == "video":
-                _show_revoke_plan(plan.video, plan.consents, plan.delete_bytes)
-            return True
-
-        _session().revoke(uri, delete_bytes=delete_bytes, confirm=show)
+    # The plan is shown before anything is deleted, also with --yes.
+    _core._revoke(
+        _core.get_client(),
+        uri,
+        delete_bytes=delete_bytes,
+        confirm=show if yes else _confirm_revoke,
+        same_bytes=not only_this_record,
+    )
 
 
 # ------------------------------------------------------------- datasets ------
@@ -730,6 +744,88 @@ def _include_labeled_option(f):
     )(f)
 
 
+def _force_option(f):
+    return click.option(
+        "--force",
+        is_flag=True,
+        help="Replace an existing output file (a symlink there is replaced itself, never followed).",
+    )(f)
+
+
+def _credit_handles_option(f):
+    return click.option(
+        "--credit-handles",
+        is_flag=True,
+        help="Name contributors by their verified handle in the manifest's creator list. Default: by DID "
+        "only. A handle often is a real name or domain, and every copy of the manifest keeps it, also "
+        "after the contributor withdraws.",
+    )(f)
+
+
+def _dispute_list_options(f):
+    for opt in reversed(
+        [
+            click.option(
+                "--dispute-list",
+                "dispute_list",
+                default=None,
+                metavar="URL|FILE",
+                help="The dispute list to apply: an https URL or a local file. Default: "
+                "$CONSENTVID_DISPUTE_LIST, else https://consentvid.org/disputed.json. If it can't be "
+                "fetched, the last cached copy is used (with a warning); with none, the command fails.",
+            ),
+            click.option(
+                "--no-dispute-list",
+                "no_dispute_list",
+                is_flag=True,
+                help="Don't apply the project's dispute list: clips that people who appear in them or "
+                "rights holders disputed are then kept. The output and any manifest say so.",
+            ),
+        ]
+    ):
+        f = opt(f)
+    return f
+
+
+def _load_disputes(source: str | None, off: bool):
+    """The dispute list to apply, or None under --no-dispute-list (with a
+    warning). Fails (DisputeListError) when no copy can be had."""
+    from consentvid import disputes
+
+    if off and source:
+        raise click.UsageError("--dispute-list and --no-dispute-list exclude each other")
+    if off:
+        _warn(disputes.OFF_WARNING)
+        return None
+    return disputes.load_dispute_list(source, fresh=True)
+
+
+def _dispute_note(dl) -> str:
+    from consentvid import disputes
+
+    return dl.note() if dl is not None else disputes.OFF_NOTE
+
+
+def _dispute_summary(dl) -> str:
+    if dl is None:
+        return "Dispute list: off (--no-dispute-list)."
+    cached = f" (cached copy fetched {dl.fetched_at})" if dl.stale else ""
+    return f"Dispute list applied: {len(dl)} entr{'y' if len(dl) == 1 else 'ies'}, updated {_safe(dl.updated)}{cached}."
+
+
+def _credited_handle(did: str) -> str | None:
+    """The handle to credit ``did`` by (--credit-handles): verified, else none."""
+    from consentvid.identity import verified_handle
+
+    return _verified_handle(did, lambda d: verified_handle(d, raise_errors=True))
+
+
+def _default_dataset_name() -> str:
+    """No handle in it: dataset names end up in citations and in every copy
+    of the manifest (P-03)."""
+    return f"consentvid-{datetime.now(UTC).date()}"
+
+
 @main.command()
 @click.argument("output_path", type=click.Path(dir_okay=False, path_type=Path))
 @click.option(
@@ -738,21 +834,31 @@ def _include_labeled_option(f):
 @_filter_options
 @click.option("--tag", "tags", multiple=True, help="Only videos with any of these tags.")
 @_include_labeled_option
-@click.option("--name", default=None, help="Dataset name.")
+@click.option("--name", default=None, help="Dataset name. Default: consentvid-<date>.")
 @click.option("--description", default=None)
-def export(output_path, repo, purposes, model_classes, modalities, tags, include_labeled, name, description):
+@_credit_handles_option
+@_dispute_list_options
+@_force_option
+def export(
+    output_path, repo, purposes, model_classes, modalities, tags, include_labeled, name, description,
+    credit_handles, dispute_list, no_dispute_list, force,
+):
     """Write a Croissant-RAI manifest of one contributor's consented clips
-    (both record versions)."""
+    (both record versions). The contributor is named by DID only, unless
+    --credit-handles. Clips on the project's dispute list are left out."""
     from consentvid import signals
     from consentvid.croissant import Clip, build_manifest
-    from consentvid.identity import display_name, public_client, resolve_did
+    from consentvid.identity import public_client, resolve_did
     from consentvid.policy import covers
 
+    dl = _load_disputes(dispute_list, no_dispute_list)
     did = resolve_did(repo) if repo else _own_did()
+    if dl is not None and (hit := dl.match(dids=[did])):
+        raise ConsentVidError(f"{_safe(did)} is on the ConsentVid dispute list ({hit[0]}): nothing to export")
     client = public_client(did)
     try:
         account = signals.account_signals(did)
-    except Exception as e:  # noqa: BLE001 — fail closed
+    except Exception as e:
         raise ConsentVidError(
             f"could not check the contributor's bot label and AI-usage preferences ({type(e).__name__}: {_safe(e)})"
         ) from e
@@ -791,7 +897,7 @@ def export(output_path, repo, purposes, model_classes, modalities, tags, include
         best[c["videoUri"]] = (r.uri, c)
         cids[r.uri] = r.cid
 
-    handle = display_name(did)
+    handle = _credited_handle(did) if credit_handles else None
     clips = []
     for vuri, (curi, c) in best.items():
         if vuri not in videos:
@@ -813,6 +919,9 @@ def export(output_path, repo, purposes, model_classes, modalities, tags, include
         if sensitive and not include_labeled:
             _warn(f"left out {_safe(vuri)}: self-labeled {', '.join(sorted(sensitive))} (--include-labeled keeps it)")
             continue
+        if dl is not None and (hit := dl.match(content_hash=v.get("contentHash"), uris=[curi, vuri], dids=[did])):
+            _warn(f"left out {_safe(vuri)}: {hit[0]} (on the ConsentVid dispute list, by {hit[1]})")
+            continue
         ref = v.get("storageRef") or {}
         if ref.get("kind") == versions.BSKY_KIND:
             from consentvid import bsky
@@ -827,16 +936,18 @@ def export(output_path, repo, purposes, model_classes, modalities, tags, include
                 continue
         clips.append(Clip(curi, cids[curi], c, vuri, vcid, v, did, handle))
 
-    name = name or f"consentvid-{handle.replace('.', '-').replace(':', '-')}-{date.today()}"
-    manifest, skipped = build_manifest(clips, name=name, description=description)
+    manifest, skipped = build_manifest(
+        clips, name=name or _default_dataset_name(), description=description, dispute_note=_dispute_note(dl)
+    )
     for clip in skipped:
         _warn(
             f"left out {_safe(repr(clip.video.get('title')))}: its bytes aren't publicly reachable "
             f"(storage kind {_safe(clip.video.get('storageRef', {}).get('kind'))})"
         )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(manifest, indent=2) + "\n")
-    click.secho(f"Wrote {output_path}: {len(manifest['distribution'])} clip(s) from {_safe(handle)}", fg="green")
+    write_output(output_path, json.dumps(manifest, indent=2) + "\n", force=force)
+    click.secho(
+        f"Wrote {output_path}: {len(manifest['distribution'])} clip(s) from {_safe(handle or did)}", fg="green"
+    )
 
 
 @main.command()
@@ -847,13 +958,18 @@ def export(output_path, repo, purposes, model_classes, modalities, tags, include
     "no_relay_status",
     is_flag=True,
     help="Don't ask the relay (getRepoStatus) whether the contributor's account is active, e.g. "
-    "offline. By default a relay-level takedown makes a clip unavailable.",
+    "offline. By default a relay-level takedown makes a clip unavailable. This also turns off "
+    "rollback detection (STALE): the relay's newest revision is what shows the PDS served the latest commit.",
 )
 def verify(uri, as_json, no_relay_status):
     """Cryptographically verify a record against its author's repo (no login).
 
     Checks the commit signature against the DID's key and the Merkle proof of
     the record's presence or absence, then validates the record.
+
+    Exits 1 if the record is absent, invalid, stale (rolled back), its account
+    is unavailable at the relay, its Bluesky post doesn't hold its bytes, or
+    it is a consent whose expiresAt has passed (it grants nothing now).
     """
     from consentvid.resync import stale_against, witness_rev_of
     from consentvid.verify import fetch_verified
@@ -867,6 +983,9 @@ def verify(uri, as_json, no_relay_status):
     rec = fetch_verified(at)
     errors = validate_in_repo(at.collection, rec.value, at.did, rkey=at.rkey) if rec.present else []
     stale = stale_against(witnessed, rec)
+    from consentvid.resync import rollback_note
+
+    note = rollback_note(not no_relay_status, witnessed) if rec.present else None
     post_problem = None
     if rec.present and not errors and at.collection == VIDEO_V2_NSID:
         ref = versions.video_view(VIDEO_V2_NSID, rec.value, at.did).get("storageRef") or {}
@@ -888,6 +1007,9 @@ def verify(uri, as_json, no_relay_status):
             relay_lag = answer[1]  # the relay's own processing state, not the account's (R3-01)
         elif answer is not None and not answer[0]:
             relay = answer[1] or "inactive"
+    # A consent past its expiresAt grants nothing, however well it verifies.
+    expired = rec.present and at.collection in CONSENT_NSIDS and isinstance(rec.value, dict) and is_expired(rec.value)
+    expires_at = rec.value.get("expiresAt") if expired else None
     if as_json:
         click.echo(
             json.dumps(
@@ -902,10 +1024,13 @@ def verify(uri, as_json, no_relay_status):
                     "relayProcessingStatus": relay_lag,
                     "relayWitnessedRev": witnessed,
                     "stale": stale,
+                    "rollbackNote": note,
                     "postProblem": post_problem,
+                    "expired": expires_at,
                     "value": rec.value,
                 },
                 indent=2,
+                default=_json_link,
             )
         )
     elif not rec.present:
@@ -924,15 +1049,35 @@ def verify(uri, as_json, no_relay_status):
                 "the PDS served a rolled-back or stale repo",
                 fg="red",
             )
+        if note:
+            click.secho(f"  note: {note} (a replayed older commit could hide a withdrawal)", fg="yellow")
         if post_problem:
             click.secho(f"  BYTES: {_safe(post_problem)}", fg="red")
+        if expired:
+            click.secho(f"  EXPIRED: this consent ended at {_safe(expires_at)}; it grants nothing now", fg="red")
         if relay:
             click.secho(f"  UNAVAILABLE: the relay reports the account {_safe(relay)}", fg="red")
         elif relay_lag:
             click.secho(f"  note: relay reports {_safe(relay_lag)}; live indexes may be stale", fg="yellow")
-        click.echo(json.dumps(rec.value, indent=2, default=str))
-    if not rec.present or errors or relay or stale or post_problem:
+        click.echo(json.dumps(rec.value, indent=2, default=_json_link))
+    if not rec.present or errors or relay or stale or post_problem or expired:
         sys.exit(1)
+
+
+def _json_link(value):
+    """atproto JSON for what a verified DAG-CBOR read leaves as bytes: a CID
+    link (blob refs, strongRefs) as {"$link": ...}, other bytes as
+    {"$bytes": base64}."""
+    import base64
+
+    if isinstance(value, (bytes, bytearray)):
+        from consentvid.bsky import _link
+
+        cid = _link(bytes(value))
+        if cid:
+            return {"$link": cid}
+        return {"$bytes": base64.b64encode(bytes(value)).decode("ascii").rstrip("=")}
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 _MARK = {
@@ -948,6 +1093,8 @@ _MARK = {
     "conflicting-preference": ("PREF", "red"),
     "labeled": ("LABELED", "red"),
     "stale": ("STALE", "red"),
+    "disputed": ("LISTED", "red"),
+    "disputed-bytes": ("DISPUTED", "red"),
     "unknown": ("?", "yellow"),
 }
 
@@ -971,8 +1118,16 @@ _MARK = {
     default=True,
     show_default=True,
     help="--strict (default) drops clips that couldn't be checked (network errors, PDS 5xx); "
-    "--lenient keeps them as they are, unverified. Whoever runs a contributor's PDS can make "
-    "its clips uncheckable, so only use --lenient on manifests you built yourself.",
+    "--lenient doesn't count them as dropped and, with --write, puts them as they are, "
+    "unverified, in a separate quarantine manifest (see --quarantine), never in the dataset. "
+    "Whoever runs a contributor's PDS can make its clips uncheckable.",
+)
+@click.option(
+    "--quarantine",
+    "quarantine_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="With --lenient --write: where to write the clips that couldn't be checked "
+    "(default: <write stem>.unverified.json). Re-run resync on it later; don't use it as a dataset.",
 )
 @click.option("--check", is_flag=True, help="Exit with status 1 if any clip must be dropped.")
 @click.option("--json", "as_json", is_flag=True)
@@ -983,9 +1138,29 @@ _MARK = {
     "no_relay_status",
     is_flag=True,
     help="Don't ask the relay (getRepoStatus) whether the contributor's account is active, e.g. "
-    "offline. By default a relay-level takedown makes a clip unavailable.",
+    "offline. By default a relay-level takedown makes a clip unavailable. This also turns off "
+    "rollback detection: the relay's newest revision is what shows a PDS didn't serve an older commit.",
 )
-def resync(input_path, write_path, min_provenance, strict, check, as_json, workers, include_labeled, no_relay_status):
+@click.option(
+    "--no-rollback-check",
+    "no_rollback_check",
+    is_flag=True,
+    help="Keep a clip VALID (with a note) when the relay names no revision for its repo, instead of "
+    "reporting it unknown. Without that revision a replayed older commit could hide a withdrawal.",
+)
+@click.option(
+    "--deleted-list",
+    "deleted_list",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Write the clips that must be dropped, one per line: sha256, contentUrl and status, "
+    "tab-separated. Delete your copies of them (match by sha256).",
+)
+@_dispute_list_options
+@_force_option
+def resync(
+    input_path, write_path, min_provenance, strict, quarantine_path, check, as_json, workers, include_labeled,
+    no_relay_status, no_rollback_check, deleted_list, dispute_list, no_dispute_list, force,
+):
     """Verify that every clip's consent still stands, before you use a dataset.
 
     INPUT_PATH is a Croissant manifest or a C2PA-stamped video file. Each
@@ -996,9 +1171,15 @@ def resync(input_path, write_path, min_provenance, strict, check, as_json, worke
     consent, but nothing binds that file's bytes to it. Use the registered
     bytes (same sha256) instead. --write rebuilds every kept manifest entry
     from the verified records.
+
+    Clips on the project's dispute list (disputed by someone who appears in
+    them or by a rights holder) are DISPUTED and dropped; see --dispute-list.
     """
     from consentvid import resync as rs
 
+    if quarantine_path and (strict or not write_path):
+        raise click.UsageError("--quarantine needs --lenient and --write")
+    dl = _load_disputes(dispute_list, no_dispute_list)
     try:
         manifest = rs.load_manifest_json(input_path.read_bytes())
     except ConsentVidError:
@@ -1015,7 +1196,7 @@ def resync(input_path, write_path, min_provenance, strict, check, as_json, worke
             receipt, c2pa_state = ce.extract_consent_receipt(input_path)
         except ConfigError:
             raise
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             raise ConsentVidError(
                 f"{input_path} is neither a manifest nor a readable C2PA file: {_safe(e)}"
             ) from e
@@ -1031,6 +1212,8 @@ def resync(input_path, write_path, min_provenance, strict, check, as_json, worke
         workers=workers,
         relay_status=not no_relay_status,
         include_labeled=include_labeled,
+        rollback_check=not no_rollback_check,
+        disputes=dl,
     )
     drop_statuses = rs.DROP_STATUSES + ((rs.UNKNOWN,) if strict else ())
     n_drop = sum(r.status in drop_statuses for r in results)
@@ -1046,8 +1229,12 @@ def resync(input_path, write_path, min_provenance, strict, check, as_json, worke
         reset = click.style("", reset=True)
         click.echo(reset + "\n" + ", ".join(f"{s}: {n}" for s, n in counts.items() if n))
         click.echo(reset + f"{n_drop} of {len(results)} clip(s) must be dropped before use.")
+        click.echo(_dispute_summary(dl))
         if counts[rs.UNKNOWN] and not strict:
-            _warn("some clips couldn't be checked (network); --lenient keeps them. Re-run to check again.")
+            _warn(
+                "some clips couldn't be checked (network); --lenient doesn't count them as dropped, "
+                "but they are unverified and never written to the dataset. Re-run to check again."
+            )
         if manifest is not None and not write_path:
             click.echo(
                 "Note: dataset-level text (description, rai:*, creator) is not verified; use --write "
@@ -1056,13 +1243,47 @@ def resync(input_path, write_path, min_provenance, strict, check, as_json, worke
     if write_path:
         if manifest is None:
             raise click.UsageError("--write needs a manifest as input")
-        cleaned = rs.filter_manifest(manifest, results, now_iso(), strict=strict)
-        write_path.parent.mkdir(parents=True, exist_ok=True)
-        write_path.write_text(json.dumps(cleaned, indent=2) + "\n")
+        now = now_iso()
+        # The dataset only ever holds verified clips; --lenient's unverified
+        # ones go to a separate quarantine file, never merged in.
+        cleaned = rs.filter_manifest(manifest, results, now, strict=True, dispute_note=_dispute_note(dl))
+        quarantine = None if strict else rs.quarantine_manifest(manifest, results, now)
+        if quarantine is not None:
+            quarantine_path = quarantine_path or write_path.with_name(f"{write_path.stem}.unverified.json")
+            if quarantine_path.resolve() == write_path.resolve():
+                raise click.UsageError("--quarantine must not be the --write file")
+        # All outputs or none: a dataset written without its quarantine (or
+        # its deleted list) would look complete.
+        for p in (write_path, quarantine_path if quarantine is not None else None, deleted_list):
+            if p:
+                refuse_existing(p, force=force)
+        write_output(write_path, json.dumps(cleaned, indent=2) + "\n", force=force)
         if not as_json:
             click.echo(f"Wrote {write_path} ({len(cleaned['distribution'])} clip(s)).")
+        if quarantine is not None:
+            write_output(quarantine_path, json.dumps(quarantine, indent=2) + "\n", force=force)
+            if not as_json:
+                _warn(
+                    f"wrote {quarantine_path} ({len(quarantine['distribution'])} unverified clip(s)): "
+                    "not for use; re-run resync on it later."
+                )
+    if deleted_list:
+        # check_all keeps the order of its items: results[i] is items[i].
+        dropped = [(item, r) for item, r in zip(items, results, strict=True) if r.status in drop_statuses]
+        write_output(deleted_list, "".join(_deleted_line(item, r) for item, r in dropped), force=force)
+        if not as_json:
+            click.echo(f"Wrote {deleted_list} ({len(dropped)} clip(s) to delete from your copies).")
     if check and n_drop:
         sys.exit(1)
+
+
+def _deleted_line(item, result) -> str:
+    """One --deleted-list line: sha256, contentUrl, status (tab-separated).
+    Both come from the manifest: a malformed hash becomes '-', and the URL
+    is escaped so a crafted one can't add lines or columns."""
+    sha = item.sha256 if isinstance(item.sha256, str) and re.fullmatch(r"[0-9a-f]{64}", item.sha256) else "-"
+    url = _safe(item.content_url) if item.content_url else "-"
+    return f"{sha}\t{url}\t{result.status}\n"
 
 
 @main.command("embed-c2pa")
@@ -1074,16 +1295,23 @@ def resync(input_path, write_path, min_provenance, strict, check, as_json, worke
     type=click.Path(dir_okay=False, path_type=Path),
     help="Default: <video>.c2pa.<ext>. An existing file (or symlink) there is refused, never overwritten.",
 )
-def embed_c2pa(video_path, consent_uri, output_path):
+@click.option(
+    "--include-handle",
+    is_flag=True,
+    help="Also embed the contributor's verified handle. Default: the consent's AT-URI and CID name the "
+    "contributor by DID only. Every copy of the file keeps what is embedded, also after withdrawal.",
+)
+def embed_c2pa(video_path, consent_uri, output_path, include_handle):
     """Stamp a signed C2PA manifest carrying the consent receipt into a copy of
     the video, so a pointer to the consent survives the file leaving the
     platform. It is a pointer, not proof: resync reports stamped files as
-    UNBOUND (the stamped bytes differ from the registered ones).
+    UNBOUND (the stamped bytes differ from the registered ones). The stamp
+    does not show current consent: it stays in every copy after the
+    contributor withdraws.
 
     The file must be exactly the registered bytes. Needs the [c2pa] extra.
     """
     from consentvid import c2pa_embed as ce
-    from consentvid.identity import verified_handle
     from consentvid.resync import parse_consent_uri
     from consentvid.verify import fetch_verified
 
@@ -1126,7 +1354,7 @@ def embed_c2pa(video_path, consent_uri, output_path):
         video_uri=video_uri,
         video_cid=video.cid,
         video=v,
-        contributor_handle=_verified_handle(consent_at.did, lambda d: verified_handle(d, raise_errors=True)),
+        contributor_handle=_credited_handle(consent_at.did) if include_handle else None,
         contributor_did=consent_at.did,
     )
     click.secho(f"Embedded C2PA consent manifest -> {out}", fg="green")
@@ -1164,7 +1392,7 @@ def read_c2pa(video_path):
         man = ce.read_manifest(video_path)
     except ConfigError:
         raise
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         raise ConsentVidError(f"no readable C2PA manifest in {video_path.name}: {_safe(e)}") from e
     active = man.get("manifests", {}).get(man.get("active_manifest"), {})
     click.echo(f"validation_state: {_safe(man.get('validation_state'))}")
@@ -1350,7 +1578,6 @@ def doctor():
         click.echo(label + (f": {detail}" if detail else ""))
 
     click.echo(f"consentvid {__version__}, Python {sys.version.split()[0]}")
-    line(sys.version_info < (3, 14), "Python < 3.14", "the atproto SDK breaks on 3.14")
     for env_file in _env_files():
         if env_file.is_file():
             too_open = _env_file_too_open(env_file)
@@ -1364,16 +1591,16 @@ def doctor():
         line(True, "logged in", f"{_safe(client.me.handle)} ({client.me.did})")
     except Exception as e:  # noqa: BLE001
         line(False, "logged in", _safe((str(e).splitlines() or [""])[0]))
-    line(
-        media.have_ffprobe() or None,
-        "ffprobe",
-        "duration, size, metadata check" if media.have_ffprobe() else "missing (brew install ffmpeg)",
-    )
-    line(
-        media.have_ffmpeg() or None,
-        "ffmpeg",
-        "metadata stripping" if media.have_ffmpeg() else "missing: can't strip GPS/device tags",
-    )
+    for tool, have, use, missing in (
+        ("ffprobe", media.have_ffprobe, "duration, size, metadata check", "missing (brew install ffmpeg)"),
+        ("ffmpeg", media.have_ffmpeg, "metadata stripping", "missing: can't strip GPS/device tags"),
+    ):
+        try:
+            found = have()
+        except ConfigError as e:  # found, but somewhere it must not be run from
+            line(False, tool, _safe(e))
+            continue
+        line(found or None, tool, use if found else missing)
     for kind in storage.UPLOAD_KINDS:
         ok = storage.configured(kind)
         line(ok or None, f"storage {kind}", "configured" if ok else "not configured")
@@ -1383,7 +1610,7 @@ def doctor():
 
         line(True, "c2pa extra", "installed")
     except ImportError:
-        line(None, "c2pa extra", 'not installed (pip install "consentvid[c2pa]")')
+        line(None, "c2pa extra", 'not installed (in a checkout of the repository: pip install -e ".[c2pa]")')
     for nsid in lx.discover_lexicons():
         try:
             try:
@@ -1422,6 +1649,10 @@ def doctor():
                 f"{s['pending_backfill']} repo(s) queued for a re-read ({s.get('pending_retrying', 0)} retrying); "
                 "`appview index` re-reads them, `consentvid appview backfill --pending` forces it",
             )
+        if s.get("dispute_list_problem"):
+            line(False, "appview disputes", _safe(s["dispute_list_problem"]))
+        elif not s.get("dispute_list_updated"):
+            line(None, "appview disputes", "no dispute list applied yet: `appview index` or `appview export` fetches it")
         if not s["consents"] and not s["videos"]:
             line(None, "appview empty", "fill it with: consentvid appview backfill --all")
     else:
@@ -1489,7 +1720,7 @@ def appview_backfill(repos, all_repos, pending, relay):
         try:
             # _backfill_repo settles the repo's pending row itself (cleared,
             # or kept while the relay lags: R3-01).
-            did, stored, invalid = _backfill_repo(conn, repo, relay=relay)
+            _did, stored, invalid = _backfill_repo(conn, repo, relay=relay)
         except Exception as e:  # noqa: BLE001 — one bad repo must not stop the others
             conn.rollback()
             failures += 1
@@ -1504,6 +1735,8 @@ def appview_backfill(repos, all_repos, pending, relay):
         else:
             _warn("a new gap was recorded during this run; run `consentvid appview backfill --all` again")
     click.echo(f"{done} repo(s) backfilled, {failures} failed.")
+    # Withdrawn records' pre-delete images must not linger in the WAL (P-05).
+    av.checkpoint(conn)
     if failures and av.get_gap(conn):
         _warn("the gap stays recorded until every repo backfills; re-run `consentvid appview backfill --all`")
 
@@ -1596,7 +1829,13 @@ def _backfill_repo(conn, repo: str, relay: str | None = None) -> tuple[str, int,
         return _record_inactive_repo(conn, did, status[1], started)
     relay_lag = _relay_lag(answers)
     client = public_client(did)
-    listings = {collection: _core._list_all(client, did, collection) for collection in RECORD_NSIDS}
+    # A listing is the PDS's unproven claim: each record it names is re-read
+    # with its signature and Merkle proof, and only proven CIDs and values
+    # are stored (V-04). REQUIRE_VERIFIED_READ is always True outside tests.
+    if av.REQUIRE_VERIFIED_READ:
+        listings = {c: av.read_verified(did, c, _core._list_all(client, did, c)) for c in RECORD_NSIDS}
+    else:
+        listings = {c: _core._list_all(client, did, c) for c in RECORD_NSIDS}
     # Account signals (bot self-label, AI-usage preferences), read with
     # proofs; a failure fails the backfill, which is retried (fail closed:
     # the account's consents stay hidden until it succeeds).
@@ -1727,8 +1966,16 @@ def _record_inactive_repo(conn, did: str, status: str | None, started: str) -> t
     except BaseException:
         conn.rollback()
         raise
-    click.echo(f"{did}: account {status or 'inactive'}; not listed")
+    click.echo(f"{_safe(did)}: account {_shown_status(status)}; not listed")
     return did, 0, 0
+
+
+def _shown_status(status) -> str:
+    """A repo status from getRepoStatus (any PDS or relay: untrusted) as
+    printed: a status word ('takendown', 'deactivated', ...) or 'unknown'."""
+    if status is None:
+        return "inactive"
+    return status if isinstance(status, str) and re.fullmatch(r"[a-z]{1,32}", status) else "unknown"
 
 
 def _drain_repo(did: str) -> None:
@@ -1753,14 +2000,32 @@ def _drain_repo(did: str) -> None:
     help="Don't re-read pending repos (#sync, reactivations, relay lag) in the background; "
     "leave them to `appview backfill --pending`.",
 )
-def appview_index(stop_after, no_drain):
+@_dispute_list_options
+def appview_index(stop_after, no_drain, dispute_list, no_dispute_list):
     """Follow the firehose (Jetstream) and keep the index current. Resumes from
     where it stopped. Repos queued for a re-read (a #sync, a reactivated
     account, a relay that reports throttled/desynchronized) are re-read in the
-    background, one at a time, with backoff on failure."""
+    background, one at a time, with backoff on failure. The dispute list is
+    re-read at start and hourly; if none can be had, the index keeps serving
+    with the list it last applied, and `appview stats` says so."""
     from consentvid import appview as av
+    from consentvid import disputes
+
+    if dispute_list and no_dispute_list:
+        raise click.UsageError("--dispute-list and --no-dispute-list exclude each other")
+    load = None
+    if no_dispute_list:
+        _warn(
+            "the dispute list is not refreshed (--no-dispute-list): queries keep using the list "
+            "this index last applied, if any"
+        )
+    else:
+        def load():
+            return disputes.load_dispute_list(dispute_list, fresh=True)
 
     conn = av.connect()
+    if no_dispute_list:
+        av.note_dispute_problem(conn, "not refreshed: `appview index` runs with --no-dispute-list")
     s = av.stats(conn)
     click.echo(
         f"Indexing into {av.db_path()}"
@@ -1774,6 +2039,7 @@ def appview_index(stop_after, no_drain):
                 on_event=lambda op, x: click.echo(f"  [{_safe(op)}] {_safe(x)}"),
                 stop_after=stop_after,
                 drain=None if no_drain else _drain_repo,
+                disputes=load,
             )
         )
         click.echo(f"Processed {n} events.")
@@ -1794,6 +2060,7 @@ def appview_stats():
         _warn(f"events after {s['gap_since']} may be missing; repair: consentvid appview backfill --all")
     elif not s["consents"] and not s["videos"]:
         click.echo("The index is empty; fill it with: consentvid appview backfill --all")
+    _warn_dispute_state(s)
     if s["pending_backfill"]:
         click.echo(
             f"{s['pending_backfill']} repo(s) queued for a re-read (`appview index` re-reads them; "
@@ -1804,11 +2071,27 @@ def appview_stats():
             click.echo(f"  {row['did']}: {_safe(row['reason'])} ({row['attempts']} failed attempt(s){due})")
 
 
+def _warn_dispute_state(s: dict) -> None:
+    """Warn when the index has no dispute list, or its last refresh failed."""
+    if s.get("dispute_list_problem"):
+        _warn(f"dispute list: {_safe(s['dispute_list_problem'])}")
+    if not s.get("dispute_list_updated"):
+        _warn(
+            "this index has no dispute list yet: `appview index` or `appview export` fetches it; "
+            "until then, queries don't leave out disputed clips"
+        )
+
+
 @appview.command("revocations")
 @click.option("--since", default=None, help="Only revocations after this ISO timestamp.")
 @click.option("--json", "as_json", is_flag=True)
 def appview_revocations(since, as_json):
-    """Feed of withdrawn consents (poll with --since for incremental re-sync)."""
+    """Feed of withdrawn consents seen by this index.
+
+    Discovery only: Jetstream events are unsigned and can be dropped or
+    forged, so the feed can miss withdrawals; run `consentvid resync` on your
+    manifest before every use.
+    """
     from consentvid import appview as av
 
     rows = av.revocations(av.connect(), since)
@@ -1840,12 +2123,15 @@ def appview_query(
     purposes, model_classes, modalities, provenance, repo, include_revoked, include_expired, include_labeled,
     limit, as_json,
 ):
-    """Find consented clips across contributors."""
+    """Find consented clips across contributors. Clips on the dispute list
+    this index last applied are left out."""
     from consentvid import appview as av
     from consentvid.identity import resolve_did
 
+    conn = av.connect()
+    _warn_dispute_state(av.dispute_list_state(conn))
     rows = av.query_consents(
-        av.connect(),
+        conn,
         purposes=purposes,
         model_classes=model_classes,
         modalities=modalities,
@@ -1859,7 +2145,7 @@ def appview_query(
     if as_json:
         click.echo(
             json.dumps(
-                [{k: r[k] for k in r.keys() if k not in ("record", "video_record")} for r in rows], indent=2
+                [{k: r[k] for k in r if k not in ("record", "video_record")} for r in rows], indent=2
             )
         )
         return
@@ -1890,25 +2176,37 @@ def appview_query(
     help="'attested' is refused: it is self-declared and nothing verifies it yet.",
 )
 @_include_labeled_option
-@click.option("--name", default=None, help="Dataset name.")
+@click.option("--name", default=None, help="Dataset name. Default: consentvid-<date>.")
 @click.option("--description", default=None)
-def appview_export(output_path, purposes, model_classes, modalities, provenance, include_labeled, name, description):
+@_credit_handles_option
+@_dispute_list_options
+@_force_option
+def appview_export(
+    output_path, purposes, model_classes, modalities, provenance, include_labeled, name, description,
+    credit_handles, dispute_list, no_dispute_list, force,
+):
     """Build a multi-contributor Croissant-RAI manifest from the index.
+    Contributors are named by DID only, unless --credit-handles. The dispute
+    list is fetched (and stored in the index) first; clips on it are left out.
 
     Run `consentvid resync` on the result before use: the index is fed by an
     unsigned firehose, resync verifies everything cryptographically.
     """
     from consentvid import appview as av
     from consentvid.croissant import Clip, build_manifest
-    from consentvid.identity import display_name
 
+    dl = _load_disputes(dispute_list, no_dispute_list)
+    conn = av.connect()
+    if dl is not None:
+        av.apply_dispute_list(conn, dl)
     rows = av.query_consents(
-        av.connect(),
+        conn,
         purposes=purposes,
         model_classes=model_classes,
         modalities=modalities,
         provenance=provenance,
         include_labeled=include_labeled,
+        include_disputed=dl is None,
         limit=None,
     )
     clips, missing = [], 0
@@ -1939,7 +2237,7 @@ def appview_export(output_path, purposes, model_classes, modalities, provenance,
                 r["current_video_cid"],
                 video,
                 r["did"],
-                display_name(r["did"]),
+                _credited_handle(r["did"]) if credit_handles else None,
             )
         )
     if missing:
@@ -1948,12 +2246,11 @@ def appview_export(output_path, purposes, model_classes, modalities, provenance,
             "re-run `appview backfill` for their contributors"
         )
     manifest, skipped = build_manifest(
-        clips, name=name or f"consentvid-{date.today()}", description=description
+        clips, name=name or _default_dataset_name(), description=description, dispute_note=_dispute_note(dl)
     )
     if skipped:
         _warn(f"left out {len(skipped)} clip(s) without publicly reachable bytes")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    write_output(output_path, json.dumps(manifest, indent=2) + "\n", force=force)
     click.secho(
         f"Wrote {output_path}: {len(manifest['distribution'])} clip(s). "
         f"Next: consentvid resync {output_path}",

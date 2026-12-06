@@ -200,8 +200,10 @@ def test_unpin_ipfs_legitimate(monkeypatch):
     fake = FakeHttpx()
     monkeypatch.setattr(storage, "_httpx", lambda: fake)
     monkeypatch.setenv("CONSENTVID_PINATA_JWT", "jwt")
-    storage.delete_bytes({"kind": "ipfs", "value": f"ipfs://{CID}"}, HASH)
+    storage._remember_pin(CID, HASH)  # this tool pinned it for this clip
+    assert storage.delete_bytes({"kind": "ipfs", "value": f"ipfs://{CID}"}, HASH)[0] is True
     assert fake.calls == [("delete", f"https://api.pinata.cloud/pinning/unpin/{CID}")]
+    assert storage._pin_ledger() == {}  # forgotten once unpinned
 
 
 @pytest.mark.parametrize(
@@ -282,11 +284,7 @@ def test_delete_peertube_legitimate(monkeypatch):
 
     seen = _peertube(monkeypatch)
     storage.delete_bytes({"kind": "peertube", "value": "https://pt.example/w/abcdefgh12"}, PT_HASH)
-    assert seen == LOGIN + [
-        ("GET", "/api/v1/users/me"),
-        ("GET", "/api/v1/videos/abcdefgh12"),
-        ("DELETE", "/api/v1/videos/abcdefgh12"),
-    ]
+    assert seen == [*LOGIN, ("GET", "/api/v1/users/me"), ("GET", "/api/v1/videos/abcdefgh12"), ("DELETE", "/api/v1/videos/abcdefgh12")]
 
 
 def test_upload_to_peertube_real_session(monkeypatch, tmp_path):
@@ -297,7 +295,7 @@ def test_upload_to_peertube_real_session(monkeypatch, tmp_path):
     f.write_bytes(b"x")
     up = storage.upload("peertube", f, content_hash=PT_HASH, title="t")
     assert up.value.lower() == "https://pt.example/w/abcdefgh12" and up.created
-    assert seen == LOGIN + [("GET", "/api/v1/users/me"), ("POST", "/api/v1/videos/upload")]
+    assert seen == [*LOGIN, ("GET", "/api/v1/users/me"), ("POST", "/api/v1/videos/upload")]
 
 
 @pytest.mark.parametrize(
@@ -344,6 +342,7 @@ def test_upload_to_r2_reports_whether_it_created_the_object(r2):
         lambda: client_error(403, "AccessDenied"),
         lambda: TimeoutError("read timed out"),
     ],
+    ids=["503", "403", "timeout"],
 )
 def test_upload_to_r2_head_failure_is_not_absence(r2, error):
     """R2-15: only a definite 404 means 'absent, ours to create (and delete)'."""
@@ -385,9 +384,12 @@ def _pinata(monkeypatch, body):
     return seen
 
 
-@pytest.mark.parametrize("body,created", [({"isDuplicate": True}, False), ({}, False),
+@pytest.mark.parametrize("body,created", [({"isDuplicate": True}, False), ({}, True), ({"isDuplicate": None}, True),
                                           ({"isDuplicate": "false"}, False), ({"isDuplicate": False}, True)])
 def test_pinata_created_only_when_not_duplicate(monkeypatch, tmp_path, body, created):
+    """R2C-04: Pinata documents isDuplicate as optional and shows it only as
+    true, so a missing field is a new pin (recorded, so it can be unpinned);
+    an unexpected value fails closed."""
     from consentvid import storage
 
     _pinata(monkeypatch, body)
@@ -426,6 +428,7 @@ def _kubo(monkeypatch, pin_ls):
         (lambda: __import__("httpx").Response(500, json={"Message": "something else broke"}), False),
         (lambda: __import__("httpx").Response(500, text="not json"), False),
     ],
+    ids=["already-pinned", "not-pinned", "other-error", "not-json"],
 )
 def test_kubo_created_only_when_not_already_pinned(monkeypatch, tmp_path, pin_ls, created):
     from consentvid import storage
@@ -452,7 +455,7 @@ def test_ipfs_without_configuration_refuses(monkeypatch, tmp_path):
     f = tmp_path / "v.mp4"
     f.write_bytes(b"x")
     with pytest.raises(ConfigError):
-        storage.add_to_ipfs(f)
+        storage.add_to_ipfs(f, HASH)
     with pytest.raises(ConfigError):
         storage.upload("ipfs", f, content_hash=HASH, title="t")
 

@@ -1,0 +1,2 @@
+/* Without JavaScript the page cannot be framed into doing anything; show the "needs JavaScript" notice. */
+html:not(.unframed) body { display: block !important; }

@@ -5,11 +5,20 @@
 // "automated account" description, keeping every other profile field.
 // Pass --dry-run to print the new profile without writing it.
 
+import { pathToFileURL } from 'node:url'
+
 import { pdsFromDidDoc, xrpc } from '../src/xrpc.js'
 
 export const DESCRIPTION =
   'Automated account (bot) for ConsentVid, a consent-first open video dataset. ' +
   'I only reply when you tag a video post #consentvid or mention me. https://consentvid.org'
+
+// The account's own PDS from the createSession answer: pdsFromDidDoc needs
+// the DID to check that the document is about this account. Falls back to
+// the entryway (which forwards) when the document names no usable PDS.
+export function sessionPds(s, entry) {
+  return pdsFromDidDoc(s?.didDoc, s?.did) || entry
+}
 
 export function withBotProfile(existing) {
   const profile = { ...(existing || {}), $type: 'app.bsky.actor.profile' }
@@ -28,7 +37,7 @@ async function main() {
   const s = await xrpc(fetch, entry, 'com.atproto.server.createSession', {
     body: { identifier: BOT_HANDLE, password: BOT_APP_PASSWORD },
   })
-  const pds = pdsFromDidDoc(s.didDoc) || entry
+  const pds = sessionPds(s, entry)
   let existing = null
   let swapRecord
   try {
@@ -52,7 +61,8 @@ async function main() {
   console.log(`profile of ${s.handle} (${s.did}) now carries the bot self-label`)
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Run only as a script, not when the tests import this file.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((e) => {
     console.error(e.message)
     process.exit(1)

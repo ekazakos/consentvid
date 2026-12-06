@@ -16,7 +16,6 @@ Publishing a lexicon = writing that schema record + the DNS TXT record.
 from __future__ import annotations
 
 import json
-import subprocess
 from functools import cache
 from importlib import resources
 
@@ -96,10 +95,8 @@ def lexicon_txt_values(nsid: str) -> list[str]:
     from consentvid.errors import LexiconDnsError
 
     name = dns_record_name(nsid)
-    try:
-        import dns.resolver  # type: ignore
-    except ImportError:
-        return _dig_txt(name)
+    import dns.resolver
+
     try:
         answers = dns.resolver.resolve(name, "TXT", lifetime=10)
     except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
@@ -107,22 +104,6 @@ def lexicon_txt_values(nsid: str) -> list[str]:
     except Exception as e:  # noqa: BLE001 — Timeout, LifetimeTimeout, NoNameservers, ...
         raise LexiconDnsError(f"DNS lookup for {name} failed: {type(e).__name__}; retry") from None
     return [b"".join(rdata.strings).decode("utf-8", "replace") for rdata in answers]
-
-
-def _dig_txt(name: str) -> list[str]:
-    """TXT strings via the dig command (when dnspython is missing)."""
-    from consentvid.errors import LexiconDnsError
-
-    try:
-        proc = subprocess.run(["dig", "+short", "TXT", name], capture_output=True, text=True, timeout=10)
-    except FileNotFoundError:
-        raise LexiconDnsError(f"DNS lookup for {name} failed: neither dnspython nor dig is available") from None
-    except subprocess.SubprocessError as e:
-        raise LexiconDnsError(f"DNS lookup for {name} failed: {type(e).__name__}; retry") from None
-    if proc.returncode != 0:
-        raise LexiconDnsError(f"DNS lookup for {name} failed: dig exited {proc.returncode}; retry")
-    # dig prints one record per line, its strings quoted and space-separated.
-    return ["".join(part for part in line.split('"')[1::2]) for line in proc.stdout.splitlines()]
 
 
 def resolve_did_via_dns(nsid: str, *, strict: bool = False) -> str | None:

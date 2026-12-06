@@ -29,6 +29,7 @@ JSONL log after an interruption.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from collections import deque
@@ -281,8 +282,16 @@ class Revocation:
 
     withdrawn: tuple[str, ...]  # consent URIs
     video_deleted: str | None  # the video URI, when a video was revoked
+    # True only when the storage service confirmed the bytes are deleted.
     bytes_deleted: bool = False
     bytes_note: str | None = None
+    # Other video records of yours for the same bytes, withdrawn with it
+    # (revocation is by bytes; see ``same_bytes``).
+    also_deleted: tuple[str, ...] = ()
+    # True when the deletion is expected but can't be confirmed: a PDS blob
+    # that no ConsentVid record references any more (the PDS frees it, unless
+    # another record of yours, e.g. a post of the same file, still does).
+    bytes_deletion_expected: bool = False
 
 
 @dataclass(frozen=True)
@@ -319,7 +328,7 @@ class CheckResult:
     """The verdict ``consentvid resync`` would give the clip (see
     consentvid.resync: "valid", "revoked", "expired", "modified", "invalid",
     "unavailable", "unknown", "bot-account", "conflicting-preference",
-    "labeled", "stale", ...)."""
+    "labeled", "stale", "disputed" (on the project's dispute list), ...)."""
 
     status: str
     reason: str
@@ -449,7 +458,9 @@ class Session:
         """Sign in. With ``handle`` and ``password`` (an app password, never
         your main password) a new session is created on your own PDS and
         cached in ~/.consentvid (replacing any cached one, like
-        ``consentvid login``). Without them: the cached session, else
+        ``consentvid login``; the cached one is ended on its server only
+        after the new sign-in succeeded, so wrong credentials leave you
+        logged in). Without them: the cached session, else
         CONSENTVID_HANDLE / CONSENTVID_APP_PASSWORD from the environment or
         ~/.consentvid/config.env."""
         if (handle is None) != (password is None):
@@ -458,9 +469,9 @@ class Session:
         with session._reporting():
             _core._load_env()
             if handle is not None:
-                _core._end_cached_session()
-                _core.SESSION_PATH.unlink(missing_ok=True)
-                session._client = _core._session_client(handle, password)
+                # Signs in first; only then ends the cached session it
+                # replaces, on its server (warns when it can't).
+                session._client = _core._login_replacing_session(handle, password)
             else:
                 session._client = _core.get_client()
         return session
@@ -636,16 +647,24 @@ class Session:
         uri: str,
         *,
         delete_bytes: bool = False,
+        same_bytes: bool = True,
         confirm: Callable[[RevokePlan], bool] | None = None,
     ) -> Revocation:
         """Withdraw consent. A consent URI deletes that consent; a video URI
         deletes the video and all its consents in one atomic commit
         (``delete_bytes=True`` also removes the stored bytes, unless another
-        of your videos uses them). ``confirm(plan)`` is called before
+        of your videos uses them). With ``same_bytes`` (the default) your
+        other records for the same bytes are withdrawn in the same commit,
+        and listed in ``also_deleted``. ``confirm(plan)`` is called before
         anything is deleted; returning False raises Cancelled."""
         with self._write():
-            out = _core._revoke(self._client, uri, delete_bytes=delete_bytes, confirm=confirm)
-        return Revocation(tuple(out.withdrawn), out.video_deleted, out.bytes_deleted, out.bytes_note)
+            out = _core._revoke(
+                self._client, uri, delete_bytes=delete_bytes, confirm=confirm, same_bytes=same_bytes
+            )
+        return Revocation(
+            tuple(out.withdrawn), out.video_deleted, out.bytes_deleted, out.bytes_note, tuple(out.also_deleted),
+            out.bytes_deletion_expected,
+        )
 
     # -- reads --
 
@@ -697,13 +716,28 @@ class Session:
             )
         return out
 
-    def check(self, uri: str, *, include_labeled: bool = False, relay_status: bool = True) -> CheckResult:
+    def check(
+        self,
+        uri: str,
+        *,
+        include_labeled: bool = False,
+        relay_status: bool = True,
+        rollback_check: bool = True,
+        dispute_list=None,
+    ) -> CheckResult:
         """Check one clip the way ``consentvid resync`` checks a dataset entry
         (proof-verified reads of the consent and the video, its bytes'
-        binding, expiry, the account's state and signals). ``uri``: a video
-        or consent URI, anyone's (no login needed for the reads)."""
+        binding, expiry, the account's state and signals, the dispute list).
+        ``uri``: a video or consent URI, anyone's (no login needed for the
+        reads). ``dispute_list``: see :func:`check`."""
         with self._reporting():
-            return check(uri, include_labeled=include_labeled, relay_status=relay_status)
+            return check(
+                uri,
+                include_labeled=include_labeled,
+                relay_status=relay_status,
+                rollback_check=rollback_check,
+                dispute_list=dispute_list,
+            )
 
     # -- bulk --
 
@@ -909,8 +943,25 @@ class Session:
 # ------------------------------------------------------------ check ---------
 
 
-def check(uri: str, *, include_labeled: bool = False, relay_status: bool = True) -> CheckResult:
-    """Module-level :meth:`Session.check`: needs no login."""
+def check(
+    uri: str,
+    *,
+    include_labeled: bool = False,
+    relay_status: bool = True,
+    rollback_check: bool = True,
+    dispute_list=None,
+) -> CheckResult:
+    """Module-level :meth:`Session.check`: needs no login. Statuses are
+    resync's, for the same reasons (a failed read is UNKNOWN only when the
+    network failed). ``rollback_check``: see resync.check.
+
+    ``dispute_list``: None (default) applies the project's dispute list
+    ($CONSENTVID_DISPUTE_LIST, else https://consentvid.org/disputed.json;
+    loaded once per MEMO_TTL_S, the cached copy if it can't be fetched,
+    DisputeListError if there is none); an https URL or a file path applies
+    that list; a ``disputes.DisputeList`` (from
+    ``consentvid.disputes.load_dispute_list()``) applies it as is; False
+    applies none (a warning says so). A listed clip is "disputed"."""
     from consentvid import resync
     from consentvid.croissant import Clip, build_manifest
 
@@ -932,10 +983,17 @@ def check(uri: str, *, include_labeled: bool = False, relay_status: bool = True)
     def result(status, reason, verified=False):
         return CheckResult(status, reason, verified, str(video_at) if video_at else None, str(consent_at))
 
+    dl = _dispute_list(dispute_list)
+    # Offline first: a clip listed by its URIs or account needs no reads.
+    if dl is not None and (hit := dl.match(uris=(str(consent_at), str(video_at) if video_at else None), dids=(at.did,))):
+        return result(resync.DISPUTED, f"{hit[0]}: on the ConsentVid dispute list (by {hit[1]})")
+
+    # No identity, witness or relay answer from an earlier call (V-08).
+    resync.reset_caches()
     try:
         consent = fetch_verified(consent_at)
-    except Exception as e:  # noqa: BLE001 — couldn't check
-        return result(resync.UNKNOWN, f"couldn't read the consent: {type(e).__name__}: {e}")
+    except Exception as e:  # noqa: BLE001 — classified as resync does
+        return result(*resync.read_failure("the consent", e))
     if not consent.present:
         return result(resync.REVOKED, "no consent record (never given, or withdrawn)", consent.proven)
     try:
@@ -953,8 +1011,8 @@ def check(uri: str, *, include_labeled: bool = False, relay_status: bool = True)
     video_at = claimed
     try:
         video = fetch_verified(video_at)
-    except Exception as e:  # noqa: BLE001
-        return result(resync.UNKNOWN, f"couldn't read the video: {type(e).__name__}: {e}")
+    except Exception as e:  # noqa: BLE001 — classified as resync does
+        return result(*resync.read_failure("the video", e))
     if not video.present:
         return result(resync.REVOKED, "the video record is gone", video.proven)
     try:
@@ -967,8 +1025,26 @@ def check(uri: str, *, include_labeled: bool = False, relay_status: bool = True)
         kind = (v_view.get("storageRef") or {}).get("kind")
         return result(resync.INVALID, f"no public contentUrl: the bytes aren't publicly reachable (storage {kind})")
     item = resync.items_from_manifest(manifest)[0]
-    res = resync.check(item, include_labeled=include_labeled, relay_status=relay_status, fetch=fetch_verified)
+    res = resync.check(
+        item, include_labeled=include_labeled, relay_status=relay_status, rollback_check=rollback_check,
+        fetch=fetch_verified,
+    )
+    resync.apply_dispute_list([item], [res], dl)
     return CheckResult(res.status, res.reason, res.verified, res.videoUri or str(video_at), res.consentUri)
+
+
+def _dispute_list(value):
+    """The dispute list ``check`` applies (see its ``dispute_list``)."""
+    from consentvid import disputes
+
+    if value is False:
+        _core._warn(disputes.OFF_WARNING)
+        return None
+    if isinstance(value, disputes.DisputeList):
+        return value
+    if value is None or isinstance(value, str):
+        return disputes.load_dispute_list(value or None)
+    raise UsageError("dispute_list must be None, False, a URL or file path, or a DisputeList", param_hint="dispute_list")
 
 
 # ------------------------------------------------------------ bulk helpers ---
@@ -1033,6 +1109,9 @@ def _append_resume_log(path: Path, result: BulkResult, fingerprint: str | None) 
         "error_type": result.error_type,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
+    # Owner-only from the first byte: keys are local file paths (P-19.3).
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        os.fchmod(fd, 0o600)  # a log created by an older version
         f.write(json.dumps(entry) + "\n")
         f.flush()

@@ -27,14 +27,17 @@ future are refused here, so a forged far-future rev can't outrank them.
 
 Robustness, as the sync spec asks:
 
-* a signature that doesn't match is retried once per DID and process with a
-  freshly resolved DID document (the key may have rotated, or the repo moved);
+* a signature that doesn't match is retried once per DID and run
+  (resync.reset_caches) with a freshly resolved DID document (the key may
+  have rotated, or the repo moved);
 * a PDS whose ``sync.getRecord`` is broken (5xx / not implemented) is read
   with ``sync.getLatestCommit`` + ``sync.getBlocks`` instead, walking the
-  same MST path one block at a time; every block is still checked against
-  its CID, so the fallback trusts nothing more;
+  same MST path one block at a time (at most MAX_BLOCK_FETCHES calls); every
+  block is still checked against its CID, so the fallback trusts nothing more;
 * reads honour 429 rate limits and retry transient errors
-  (:func:`consentvid.identity.with_retry`), at most a few at a time per host.
+  (:func:`consentvid.identity.with_retry`), at most a few at a time per host;
+* inside an :func:`consentvid.identity.time_budget` (resync runs every clip
+  in one), reads stop with DeadlineExceeded once the budget is spent.
 """
 
 from __future__ import annotations
@@ -50,6 +53,7 @@ from atproto_client.exceptions import BadRequestError
 
 from consentvid.errors import RepoUnavailable, SignatureMismatch, VerificationError
 from consentvid.identity import (
+    check_budget,
     client_for,
     host_slot,
     invalidate_identity,
@@ -66,9 +70,12 @@ _REPO_STATUS_ERRORS = {
     "RepoTakendown": "takendown",
     "RepoSuspended": "suspended",
 }
-# getBlocks fallback: the commit, at most 64 MST nodes (the depth cap), and
-# the record block.
-MAX_BLOCK_FETCHES = 66
+# getBlocks fallback: the commit, the MST nodes on the path and the record
+# block. An MST of fanout 4 holding 10^7 records is about 12 layers deep; a
+# deeper path needs keys ground onto high layers (~4^L hashes for layer L),
+# which only a hostile PDS does (R2V-01): one fallback read makes at most
+# this many getBlocks calls.
+MAX_BLOCK_FETCHES = 24
 # Entries per MST node. With fanout 4 a real node holds a handful; the cap
 # only bounds what a hostile PDS can make us decode.
 MAX_NODE_ENTRIES = 1024
@@ -78,6 +85,14 @@ MAX_CAR_BLOCKS = 4096
 _refreshed: set[str] = set()  # DIDs whose identity was re-resolved after a mismatch
 _moved: set[str] = set()  # DIDs re-resolved after a repo-status error (R3-04)
 _refreshed_lock = threading.Lock()
+
+
+def reset_refreshes() -> None:
+    """Allow one more refresh per DID (resync.reset_caches, at the start of
+    each run): the allowance is per run, not for the life of the process."""
+    with _refreshed_lock:
+        _refreshed.clear()
+        _moved.clear()
 
 
 @dataclass(frozen=True)
@@ -99,7 +114,7 @@ def fetch_verified(uri: str | AtUri) -> VerifiedRecord:
         return _fetch_verified(at)
     except SignatureMismatch:
         # Sync spec: on a signature failure, refresh the identity in case it
-        # recently changed. Once per DID and process, so a hostile PDS can't
+        # recently changed. Once per DID and run, so a hostile PDS can't
         # make us hammer the DID directory.
         with _refreshed_lock:
             if at.did in _refreshed:
@@ -114,7 +129,7 @@ def fetch_verified(uri: str | AtUri) -> VerifiedRecord:
         # once the old copy is deleted. Before calling that a deactivation
         # or a deletion, re-resolve the DID (the sync spec's advice when
         # hosting may have changed) and ask the PDS it names now, if that is
-        # another one. Once per DID and process.
+        # another one. Once per DID and run.
         with _refreshed_lock:
             if at.did in _moved:
                 raise
@@ -126,6 +141,7 @@ def fetch_verified(uri: str | AtUri) -> VerifiedRecord:
 
 
 def _fetch_verified(at: AtUri) -> VerifiedRecord:
+    check_budget(f"read of {at}")  # identity.time_budget (R2V-01)
     ident = resolve_identity(at.did)
     # The client comes from the same identity as the host slot and the key:
     # never another PDS than the one the DID document named (R3-04).
@@ -209,7 +225,7 @@ def _car_blocks(car) -> tuple[list, dict[bytes, bytes]]:
         raise VerificationError("malformed CAR: truncated header")
     try:
         header = libipld.decode_dag_cbor(car[pos : pos + n])
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         raise VerificationError(f"malformed CAR header: {e}") from e
     if not isinstance(header, dict) or header.get("version") != 1 or not isinstance(header.get("roots"), list):
         raise VerificationError("malformed CAR header (want version 1 with a roots list)")
@@ -257,7 +273,7 @@ def _fetch_via_blocks(client, at: AtUri, ident, key: str) -> VerifiedRecord:
         commit_cid = _cid_bytes(str(latest.cid))
     except VerificationError:
         raise
-    except Exception as e:  # noqa: BLE001 — not a CID at all
+    except Exception as e:
         raise VerificationError(f"malformed commit CID from getLatestCommit: {e}") from e
     cache: dict[bytes, bytes] = {}  # raw bytes; _block checks each hash
     fetches = 0
@@ -269,6 +285,7 @@ def _fetch_via_blocks(client, at: AtUri, ident, key: str) -> VerifiedRecord:
         fetches += 1
         if fetches > MAX_BLOCK_FETCHES:
             raise VerificationError("MST walk needs too many getBlocks calls")
+        check_budget(f"getBlocks for {at}")
         cid_str = libipld.encode_cid(cid)
         with host_slot(ident.pds):
             try:
@@ -286,7 +303,7 @@ def _fetch_via_blocks(client, at: AtUri, ident, key: str) -> VerifiedRecord:
         return blocks[cid]
 
     try:
-        commit = _block(get_block, commit_cid)
+        commit = _block(get_block, commit_cid, canonical=True)
         rev = _check_commit(commit, did=at.did, signing_key=ident.signing_key)
         if rev != getattr(latest, "rev", None):
             # getLatestCommit names the head by CID and rev: a commit block
@@ -322,7 +339,7 @@ def _verify_car(car_bytes: bytes, *, did: str, signing_key: str, key: str):
         raise VerificationError("CAR has no root (the commit)")
     # The repository spec fixes only the first root: the commit.
     get_block = _dict_getter(blocks)
-    commit = _block(get_block, roots[0])
+    commit = _block(get_block, roots[0], canonical=True)
     rev = _check_commit(commit, did=did, signing_key=signing_key)
     record_cid = _mst_lookup(get_block, commit["data"], key.encode())
     if record_cid is None:
@@ -350,6 +367,10 @@ def _check_commit(commit, *, did: str, signing_key: str) -> str:
     sig = commit.get("sig")
     if not isinstance(sig, bytes):
         raise VerificationError("commit is unsigned")
+    if len(sig) != 64:
+        # atproto signatures are the 64-byte compact r||s form; a padded
+        # one could still verify and give one signed statement many CIDs.
+        raise VerificationError(f"commit signature is {len(sig)} bytes, not 64")
     unsigned = {k: v for k, v in commit.items() if k != "sig"}
     if not isinstance(commit.get("data"), bytes):
         raise VerificationError("commit has no data root")
@@ -382,19 +403,26 @@ def _dict_getter(blocks: dict[bytes, bytes]) -> Callable[[bytes], bytes]:
     return get
 
 
-def _block(get_block: Callable[[bytes], bytes], cid: bytes):
+def _block(get_block: Callable[[bytes], bytes], cid: bytes, *, canonical: bool = False):
     """The decoded block ``cid``. The hash is checked over the bytes as
     received, BEFORE decoding (a CID binds the raw bytes; a decoder may
-    accept non-canonical encodings that re-encode differently)."""
+    accept non-canonical encodings that re-encode differently).
+    ``canonical``: also require the bytes to be the canonical DAG-CBOR
+    encoding of what they decode to (commits and MST nodes): the signature
+    covers a re-encoding, so a non-minimal integer would otherwise give one
+    signed commit another CID."""
     if not isinstance(cid, bytes) or not cid.startswith(_CID_PREFIX) or len(cid) != 36:
         raise VerificationError("unexpected CID type (want CIDv1 dag-cbor sha256)")
     raw = get_block(cid)
     if not isinstance(raw, (bytes, bytearray)) or hashlib.sha256(raw).digest() != cid[4:]:
         raise VerificationError("block content does not match its CID")
     try:
-        return libipld.decode_dag_cbor(bytes(raw))
-    except Exception as e:  # noqa: BLE001
+        value = libipld.decode_dag_cbor(bytes(raw))
+    except Exception as e:
         raise VerificationError(f"malformed block: {e}") from e
+    if canonical and libipld.encode_dag_cbor(value) != bytes(raw):
+        raise VerificationError("block is not canonical DAG-CBOR")
+    return value
 
 
 def mst_key_layer(key: bytes) -> int:
@@ -488,7 +516,7 @@ def _mst_lookup(get_block: Callable[[bytes], bytes], root: bytes, key: bytes) ->
         depth += 1
         if depth > 64:
             raise VerificationError("MST too deep")
-        node = _block(get_block, node_cid)
+        node = _block(get_block, node_cid, canonical=True)
         entries, keys, layer = _mst_node(node, parent_layer)
         if layer is not None and layer < 0:
             raise VerificationError("MST descends below layer 0")

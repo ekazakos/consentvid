@@ -9,11 +9,23 @@ host we are told to contact must be a public https host: no IP literals (in
 any spelling), no localhost / .local / .internal names, no names that resolve
 to private addresses, no non-default ports and no redirects. Otherwise a
 manifest could make a researcher's machine send requests into its private
-network. (Residual: DNS rebinding between our lookup and the connection.)
+network. Connections go to the very addresses that were checked
+(_PinnedBackend), so a name re-pointed after the check (DNS rebinding) can't
+redirect them, and proxy settings from the environment are ignored.
 
 Every answer from those hosts is also bounded: at most MAX_BODY decoded bytes
 and DEADLINE seconds per response, and at most ``max_pages`` pages per
-listing, so one hostile PDS cannot exhaust memory or stall a whole resync.
+listing, so one hostile PDS cannot exhaust memory. Per response is not
+enough to keep one contributor from stalling a whole resync, so the work is
+also bounded per clip and per account (time_budget): CLIP_BUDGET_S of wall
+clock per clip check, and a read-time allowance per account and run that
+grows with the account's clips (ACCOUNT_READ_BUDGET_S +
+ACCOUNT_READ_BUDGET_PER_CLIP_S each). Past either, reads raise
+DeadlineExceeded (resync: UNKNOWN). DNS lookups have their own timeout
+(records.DNS_TIMEOUT). DID documents from plc.directory get the same client
+and bounds.
+plc.directory is a trust root: the document it serves for a did:plc is
+taken as is (its operation log is not audited here).
 """
 
 from __future__ import annotations
@@ -34,15 +46,19 @@ import httpcore
 import httpx
 from atproto import Client, IdResolver
 from atproto_client.request import Request, RequestBase, _handle_request_errors, _handle_response
+from atproto_identity.did.resolvers.base_resolver import BaseResolver
 
 from consentvid.errors import ConsentVidError, RepoUnavailable
 from consentvid.records import (
+    DNS_TIMEOUT,
     check_public_host,
+    clear_address_pins,
     handle_tld_error,
     https_url_error,
     is_did,
     is_handle,
     is_ldh_host,
+    public_addresses,
     url_host_port_error,
 )
 
@@ -70,6 +86,13 @@ class HandleLookupError(ConsentVidError):
 class ResponseTooLarge(ConsentVidError):
     """An untrusted server's answer exceeded the size or time budget. Not a
     transient network error: resync treats it as INVALID, never UNKNOWN."""
+
+
+class DeadlineExceeded(ConsentVidError):
+    """The time budget of a clip check or of an account's reads ran out
+    (see time_budget). Not the server's answer about the record: resync
+    makes the clip UNKNOWN (dropped under --strict), never VALID. Never
+    retried."""
 
 
 @dataclass(frozen=True)
@@ -134,6 +157,141 @@ def _remaining(timeout: float | None, exc: type[Exception]) -> float | None:
     return min(math.inf if timeout is None else timeout, left)
 
 
+# ------------------------------------------- per-clip and per-account budgets
+#
+# DEADLINE bounds one response. A contributor running their own PDS still
+# decides how many reads a clip needs (listing pages, override reads, the
+# getBlocks fallback) and could make each one take just under DEADLINE, so a
+# resync would take hours (R2V-01). resync.check runs every clip inside
+# time_budget(CLIP_BUDGET_S, did):
+#
+# * the clip's reads, retry sleeps and lock waits must finish within
+#   CLIP_BUDGET_S of wall clock;
+# * every read charges its duration to the account (the clip's DID), whose
+#   allowance per run is ACCOUNT_READ_BUDGET_S plus
+#   ACCOUNT_READ_BUDGET_PER_CLIP_S for each of its clips in the run
+#   (reset_budgets). An account that spent it, or one of whose reads was cut
+#   off by a budget after SLOW_READ_S, is over budget for the rest of the run:
+#   its later clips fail at once (over_budget) instead of occupying workers.
+#
+# Past a budget, reads raise DeadlineExceeded, which resync makes UNKNOWN.
+
+CLIP_BUDGET_S = 120.0
+ACCOUNT_READ_BUDGET_S = 60.0
+ACCOUNT_READ_BUDGET_PER_CLIP_S = 5.0
+SLOW_READ_S = 10.0
+
+
+@dataclass
+class _Account:
+    allowance: float
+    spent: float = 0.0
+    tripped: bool = False
+
+
+@dataclass(frozen=True)
+class _Budget:
+    deadline: float  # time.monotonic()
+    did: str | None
+
+
+_budget: contextvars.ContextVar[_Budget | None] = contextvars.ContextVar("consentvid_budget", default=None)
+_accounts: dict[str, _Account] = {}
+_clips_per_did: dict[str, int] = {}
+_accounts_lock = threading.Lock()
+
+
+def reset_budgets(clips_per_did: dict[str, int] | None = None) -> None:
+    """Start a run's account budgets from nothing; ``clips_per_did``: how
+    many clips each account has in the run (default 1)."""
+    with _accounts_lock:
+        _accounts.clear()
+        _clips_per_did.clear()
+        _clips_per_did.update(clips_per_did or {})
+
+
+def _account(did: str) -> _Account:  # with _accounts_lock held
+    acct = _accounts.get(did)
+    if acct is None:
+        n = max(1, _clips_per_did.get(did, 1))
+        acct = _accounts[did] = _Account(ACCOUNT_READ_BUDGET_S + ACCOUNT_READ_BUDGET_PER_CLIP_S * n)
+    return acct
+
+
+def over_budget(did: str) -> bool:
+    """Has ``did`` spent its read-time allowance in this run (or had a read
+    cut off by a budget after SLOW_READ_S)?"""
+    with _accounts_lock:
+        acct = _accounts.get(did)
+        return acct is not None and (acct.tripped or acct.spent >= acct.allowance)
+
+
+def _charge(did: str, seconds: float, *, cut: bool) -> None:
+    with _accounts_lock:
+        acct = _account(did)
+        acct.spent += max(0.0, seconds)
+        if cut and seconds >= SLOW_READ_S:
+            acct.tripped = True
+
+
+@contextlib.contextmanager
+def time_budget(seconds: float, did: str | None = None):
+    """Run the block with a wall-clock budget of ``seconds`` (never later
+    than an enclosing one), charging reads to account ``did``'s allowance
+    (default: the enclosing budget's account)."""
+    outer = _budget.get()
+    deadline = time.monotonic() + seconds
+    if outer is not None:
+        deadline = min(deadline, outer.deadline)
+        did = did or outer.did
+    token = _budget.set(_Budget(deadline, did))
+    try:
+        yield
+    finally:
+        _budget.reset(token)
+
+
+def budget_left() -> float | None:
+    """Seconds left in the current budget (the clip's deadline or the
+    account's allowance, whichever is less; <= 0: spent), or None outside
+    any budget."""
+    b = _budget.get()
+    if b is None:
+        return None
+    left = b.deadline - time.monotonic()
+    if b.did is not None:
+        with _accounts_lock:
+            acct = _account(b.did)
+            left = 0.0 if acct.tripped else min(left, acct.allowance - acct.spent)
+    return left
+
+
+def _budget_message(what: str) -> str:
+    return (
+        f"{what}: time budget spent (at most {CLIP_BUDGET_S:.0f}s per clip, and a read-time allowance "
+        "per account and run); the contributor's server answered too slowly or needed too many reads"
+    )
+
+
+def check_budget(what: str = "read") -> None:
+    """Raise DeadlineExceeded if the current budget is spent."""
+    left = budget_left()
+    if left is not None and left <= 0:
+        raise DeadlineExceeded(_budget_message(what))
+
+
+def acquire_within_budget(lock: threading.Lock | threading.Semaphore, what: str) -> None:
+    """``lock.acquire()``, waiting no longer than the current budget allows
+    (DeadlineExceeded otherwise): a clip waiting for another clip's lookup
+    of the same account never holds its worker past its own budget."""
+    left = budget_left()
+    if left is None:
+        lock.acquire()
+        return
+    if left <= 0 or not lock.acquire(timeout=left):
+        raise DeadlineExceeded(_budget_message(what))
+
+
 class _DeadlineStream(httpcore.NetworkStream):
     def __init__(self, inner: httpcore.NetworkStream) -> None:
         self._inner = inner
@@ -171,27 +329,96 @@ class _DeadlineBackend(httpcore.SyncBackend):
         return _DeadlineStream(super().connect_unix_socket(path, timeout, socket_options))
 
 
-def _install_deadline(client: httpx.Client) -> httpx.Client:
-    """Put the deadline-aware backend under every real (httpcore) transport
-    of ``client``. Test doubles (MockTransport) have none and are left alone.
-    Relies on httpx.HTTPTransport._pool._network_backend (httpx 0.28 /
-    httpcore 1.x); tests/test_identity.py fails loudly if that changes."""
+class UnsafeHost(ConsentVidError):
+    """A host we were about to connect to is not a public host (e.g. its
+    name now resolves to a private address). An answer we refuse, not a
+    network error: never retried, never UNKNOWN."""
+
+
+def _public_addresses(host: str) -> tuple[str, ...]:
+    # The DNS lookup runs within the request's absolute deadline too.
+    timeout = _remaining(DNS_TIMEOUT, httpcore.ConnectTimeout)
+    return public_addresses(host, timeout=timeout)  # tests replace this to reach local servers
+
+
+class _PinnedBackend(_DeadlineBackend):
+    """Connects only to checked public addresses: the host name is resolved
+    by records.public_addresses (which returns the very answer an earlier
+    check_public_host(resolve=True) saw, within PIN_TTL), and the socket
+    goes to that address. TLS still uses the host name (httpcore passes it
+    as server_hostname for SNI and certificate checks; Host is the URL's),
+    so a name that is re-pointed after the check (DNS rebinding) can't
+    steer the connection elsewhere."""
+
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        try:
+            addrs = _public_addresses(host)
+        except ValueError as e:
+            raise UnsafeHost(f"refusing to connect to {host}: {e}") from None
+        except OSError as e:
+            raise httpcore.ConnectError(f"cannot look up {host}: {e}") from e
+        error: httpcore.ConnectError | None = None
+        for addr in addrs:  # in resolver order, like socket.create_connection
+            try:
+                return super().connect_tcp(addr, port, timeout, local_address, socket_options)
+            except httpcore.ConnectError as e:
+                error = e
+        raise error or httpcore.ConnectError(f"no address for {host}")
+
+
+def _install_deadline(client: httpx.Client, *, pin: bool = False) -> httpx.Client:
+    """Put the deadline-aware backend (``pin``: the address-pinning one)
+    under every real (httpcore) transport of ``client``. Test doubles
+    (MockTransport) have none and are left alone. Relies on
+    httpx.HTTPTransport._pool._network_backend (httpx 0.28 / httpcore 1.x);
+    tests/test_identity.py fails loudly if that changes."""
     transports = [client._transport, *(t for t in client._mounts.values() if t is not None)]
     for t in transports:
         if isinstance(t, httpx.HTTPTransport):
             pool = t._pool
             if not hasattr(pool, "_network_backend"):
                 raise RuntimeError("httpx/httpcore internals changed: no _pool._network_backend")
-            pool._network_backend = _DeadlineBackend()
+            pool._network_backend = _PinnedBackend() if pin else _DeadlineBackend()
     return client
+
+
+def _untrusted_client(**kwargs) -> httpx.Client:
+    """An httpx client for hosts chosen by contributors (PDS, did:web,
+    handle, PLC, relay): no redirects, no proxy or other settings from the
+    environment (an HTTPS_PROXY would connect for us, around the address
+    check), the absolute deadline, and connections pinned to checked public
+    addresses."""
+    client = httpx.Client(follow_redirects=False, timeout=_TIMEOUT, trust_env=False, **kwargs)
+    return _install_deadline(client, pin=True)
 
 
 def capped_send(client: httpx.Client, request: httpx.Request) -> httpx.Response:
     """Send ``request`` and read the (decoded) body within MAX_BODY bytes and
     DEADLINE seconds (connect, TLS, headers and body together, when the client
-    went through _install_deadline). Returns a fully read Response."""
-    deadline = time.monotonic() + DEADLINE
+    went through _install_deadline), and within the current time_budget, if
+    any (DeadlineExceeded when that is what cuts it off; the time taken is
+    charged to the budget's account). Returns a fully read Response."""
+    start = time.monotonic()
+    deadline = start + DEADLINE
     host = request.url.host
+    _last_host.value = host  # with_retry charges its waits to this host
+    budget = _budget.get()
+    by_budget = False
+    if budget is not None:
+        left = budget_left()
+        if left is not None and left <= 0:
+            raise DeadlineExceeded(_budget_message(f"request to {host}"))
+        if left is not None and start + left < deadline:
+            deadline, by_budget = start + left, True
+    cut = False
+
+    def too_slow() -> ConsentVidError:
+        nonlocal cut
+        if by_budget:
+            cut = True
+            return DeadlineExceeded(_budget_message(f"request to {host}"))
+        return ResponseTooLarge(f"{host} took longer than {DEADLINE:.0f}s to answer")
+
     request.headers["Accept-Encoding"] = _ACCEPT_ENCODING
     token = _deadline.set(deadline)
     try:
@@ -199,7 +426,7 @@ def capped_send(client: httpx.Client, request: httpx.Request) -> httpx.Response:
             resp = client.send(request, stream=True)
         except httpx.TimeoutException:
             if time.monotonic() >= deadline:
-                raise ResponseTooLarge(f"{host} took longer than {DEADLINE:.0f}s to answer") from None
+                raise too_slow() from None
             raise
         try:
             coding = resp.headers.get("content-encoding", "").strip().lower()
@@ -212,15 +439,17 @@ def capped_send(client: httpx.Client, request: httpx.Request) -> httpx.Response:
                     if len(buf) > MAX_BODY:
                         raise ResponseTooLarge(f"{host} sent more than {MAX_BODY} bytes")
                     if time.monotonic() > deadline:
-                        raise ResponseTooLarge(f"{host} took longer than {DEADLINE:.0f}s to answer")
+                        raise too_slow()
             except httpx.TimeoutException:
                 if time.monotonic() >= deadline:
-                    raise ResponseTooLarge(f"{host} took longer than {DEADLINE:.0f}s to answer") from None
+                    raise too_slow() from None
                 raise
         finally:
             resp.close()
     finally:
         _deadline.reset(token)
+        if budget is not None and budget.did is not None:
+            _charge(budget.did, time.monotonic() - start, cut=cut)
     headers = [
         (k, v)
         for k, v in resp.headers.multi_items()
@@ -236,7 +465,7 @@ class _NoRedirectRequest(Request):
 
     def __init__(self, **kwargs) -> None:
         RequestBase.__init__(self)
-        self._client = _install_deadline(httpx.Client(follow_redirects=False, timeout=_TIMEOUT, **kwargs))
+        self._client = _untrusted_client(**kwargs)
 
     def _send_request(self, method: str, url: str, **kwargs) -> httpx.Response:
         headers = self.get_headers(kwargs.pop("headers", None))
@@ -244,7 +473,7 @@ class _NoRedirectRequest(Request):
         try:
             req = self._client.build_request(method=method, url=url, headers=headers, **kwargs)
             return _handle_response(capped_send(self._client, req))
-        except ResponseTooLarge:
+        except (ResponseTooLarge, DeadlineExceeded):
             raise
         except Exception as e:
             _handle_request_errors(e)
@@ -253,7 +482,7 @@ class _NoRedirectRequest(Request):
 
 @lru_cache(maxsize=1)
 def _http() -> httpx.Client:
-    return _install_deadline(httpx.Client(follow_redirects=False, timeout=_TIMEOUT))
+    return _untrusted_client()
 
 
 def capped_get(url: str) -> httpx.Response:
@@ -265,9 +494,37 @@ def capped_get(url: str) -> httpx.Response:
     return resp
 
 
+PLC_URL = "https://plc.directory"
+
+
+class _CappedPlcResolver(BaseResolver):
+    """did:plc documents from PLC_URL through the untrusted-host client
+    (MAX_BODY, DEADLINE, no proxy, pinned address) instead of atproto's
+    unbounded one. A 404 is "no such DID" (None); other HTTP and transport
+    errors raise DidPlcResolverError around the httpx error, as atproto's
+    resolver does (a 410 is a tombstone: see _resolve_doc)."""
+
+    def resolve_without_validation(self, did: str) -> dict | None:
+        from atproto_identity.exceptions import DidPlcResolverError
+
+        try:
+            resp = capped_get(f"{PLC_URL}/{did}")
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                return None
+            raise DidPlcResolverError(f"Error resolving DID {did}") from e
+        except httpx.HTTPError as e:
+            raise DidPlcResolverError(f"Error resolving DID {did}") from e
+        return self._decode_did_doc_json(did, resp.content)  # validated by the caller (resolve)
+
+
 @lru_cache(maxsize=1)
 def _resolver() -> IdResolver:
-    return IdResolver(timeout=_TIMEOUT)
+    resolver = IdResolver(timeout=_TIMEOUT)
+    # did:web never goes through atproto's resolver (_resolve_did_web), and
+    # did:plc only through the capped one: no other method is reachable.
+    resolver.did._methods = {"plc": _CappedPlcResolver()}
+    return resolver
 
 
 def _txt_records(name: str) -> list[str]:
@@ -327,9 +584,9 @@ def _resolve_handle_https(handle: str) -> str | None:
             lines = resp.text.strip().splitlines()
             text = lines[0].strip() if lines else ""
             return text if is_did(text) else None
-    except HandleLookupError:
+    except (HandleLookupError, DeadlineExceeded):
         raise
-    except httpx.TransportError as e:
+    except (httpx.TransportError, OSError) as e:  # OSError: the host check's DNS lookup failed
         raise HandleLookupError(f"https://{handle}{urlsplit(url).path} unreachable ({type(e).__name__})") from e
     except (ValueError, httpx.HTTPError, ConsentVidError):
         return None
@@ -357,9 +614,10 @@ def _resolve_handle(handle: str) -> str | None:
     return None
 
 
-@lru_cache(maxsize=1024)
 def resolve_did(handle_or_did: str) -> str:
-    """Accept a handle (with or without leading @) or a DID; return the DID."""
+    """Accept a handle (with or without leading @) or a DID; return the DID.
+    A handle's DID is cached for IDENTITY_TTL (handles move between DIDs);
+    failures are not cached."""
     s = handle_or_did.strip().removeprefix("@")
     if is_did(s):
         return s
@@ -368,9 +626,14 @@ def resolve_did(handle_or_did: str) -> str:
     why = handle_tld_error(s)
     if why:
         raise ConsentVidError(f"{handle_or_did!r}: {why}")
-    did = _resolve_handle(s.lower())
+    handle = s.lower()
+    hit = _dids.get(handle)
+    if hit is not _TTLCache._MISS:
+        return hit
+    did = _resolve_handle(handle)
     if not did:
         raise ConsentVidError(f"could not resolve handle {s!r}")
+    _dids.set(handle, did)
     return did
 
 
@@ -420,7 +683,7 @@ def _resolve_did_web(did: str):
         raise RepoUnavailable(did, "invalid", f"{did}: did.json is not JSON") from e
     try:
         return _BaseResolver.validate_did_doc(did, value)
-    except Exception as e:  # noqa: BLE001 — malformed document
+    except Exception as e:
         raise RepoUnavailable(did, "invalid", f"{did}: invalid DID document ({e})") from e
 
 
@@ -493,7 +756,8 @@ class _TTLCache:
 
 _identities = _TTLCache()
 _clients = _TTLCache()
-_handles = _TTLCache()
+_handles = _TTLCache()  # DID -> verified handle
+_dids = _TTLCache()  # handle -> DID (resolve_did)
 
 
 def _claimed_handle(doc) -> str | None:
@@ -517,7 +781,7 @@ def _resolve_identity(did: str) -> Identity:
     doc = _resolve_doc(did)
     try:
         pds, signing_key, claimed_handle = doc.get_pds_endpoint(), doc.get_did_key(), _claimed_handle(doc)
-    except Exception as e:  # noqa: BLE001 — malformed document
+    except Exception as e:
         raise RepoUnavailable(did, "invalid", f"DID document for {did} is malformed: {e}") from e
     if not pds or not signing_key:
         raise RepoUnavailable(did, "invalid", f"DID document for {did} lacks a PDS or signing key")
@@ -561,7 +825,7 @@ def verified_handle(did: str, *, raise_errors: bool = False) -> str | None:
         try:
             if _resolve_handle(claimed) == did:
                 handle = claimed
-        except HandleLookupError:
+        except (HandleLookupError, DeadlineExceeded):
             if raise_errors:
                 raise
             return None  # unknown, not unverified: don't cache it
@@ -601,9 +865,18 @@ def invalidate_identity(did: str) -> None:
 def _clear_identities() -> None:
     _identities.clear()
     _handles.clear()
+    _dids.clear()
+
+
+def clear_caches() -> None:
+    """Forget every resolved identity, handle and checked host address, so
+    a new run (resync, api.check) sees key rotations and moves at once."""
+    _clear_identities()
+    clear_address_pins()
 
 
 resolve_identity.cache_clear = _clear_identities  # type: ignore[attr-defined]
+resolve_did.cache_clear = _dids.clear  # type: ignore[attr-defined]
 verified_handle.cache_clear = _handles.clear  # type: ignore[attr-defined]
 public_client.cache_clear = _clients.clear  # type: ignore[attr-defined]
 
@@ -612,34 +885,57 @@ public_client.cache_clear = _clients.clear  # type: ignore[attr-defined]
 #
 # Bluesky's PDSes allow about 3000 reads per 5 minutes per client IP
 # ("ratelimit-policy: 3000;w=300") and answer 429 beyond that. Reads honour
-# Retry-After / RateLimit-Reset (bounded per call and per process), retry
-# transient failures twice with jitter, and run at most HOST_CONCURRENCY at
-# a time against one PDS host.
+# Retry-After / RateLimit-Reset (bounded per call, per host and by the
+# current time_budget), retry transient failures twice with jitter, and run
+# at most HOST_CONCURRENCY at a time against one PDS host.
+#
+# The sleeping budget is per host (R2V-03): one hostile PDS answering 429
+# with long waits spends only its own, never the retries honest hosts need.
+# It is refilled every RETRY_BUDGET_WINDOW_S (long-lived processes: the API,
+# the AppView) and at the start of every run (resync.reset_caches, also
+# called by each api.check).
 
 HOST_CONCURRENCY = 4
 MAX_RATE_LIMIT_WAITS = 3  # per call
 MAX_RATE_LIMIT_WAIT_S = 60.0  # per wait
-RETRY_BUDGET_S = 300.0  # total sleeping per process
+RETRY_BUDGET_S = 300.0  # total sleeping per host and window
+RETRY_BUDGET_WINDOW_S = 3600.0
 MAX_TRANSIENT_RETRIES = 2
 _sleep = time.sleep  # tests replace this
 _budget_lock = threading.Lock()
-_budget_used = 0.0
+_retry_used: dict[str, list[float]] = {}  # host -> [window start (monotonic), seconds slept]
 _host_slots: dict[str, threading.Semaphore] = {}
 _host_slots_lock = threading.Lock()
+_last_host = threading.local()  # the host of this thread's latest capped_send
 
 
 def reset_retry_budget() -> None:
-    global _budget_used
+    """Give every host its full retry budget back."""
     with _budget_lock:
-        _budget_used = 0.0
+        _retry_used.clear()
 
 
-def _take_budget(seconds: float) -> bool:
-    global _budget_used
+def retry_budget_used(host: str = "") -> float:
+    """Seconds of retry sleeping ``host`` has used in its current window."""
     with _budget_lock:
-        if _budget_used + seconds > RETRY_BUDGET_S:
+        used = _retry_used.get(host)
+        return used[1] if used is not None else 0.0
+
+
+def _take_budget(seconds: float, host: str = "") -> bool:
+    """Take ``seconds`` of sleeping from ``host``'s budget, if it has them.
+    Non-finite or negative amounts are refused (a NaN would otherwise pass
+    every comparison and disable the cap)."""
+    if not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
+        return False
+    with _budget_lock:
+        now = time.monotonic()
+        used = _retry_used.get(host)
+        if used is None or now - used[0] > RETRY_BUDGET_WINDOW_S:
+            used = _retry_used[host] = [now, 0.0]
+        if used[1] + seconds > RETRY_BUDGET_S:
             return False
-        _budget_used += seconds
+        used[1] += seconds
         return True
 
 
@@ -664,6 +960,18 @@ def status_of(e: BaseException) -> int | None:
     return None
 
 
+def _host_of_error(e: BaseException) -> str | None:
+    """The host an httpx error's request went to, if it says."""
+    for x in _chain(e):
+        try:
+            host = x.request.url.host  # httpx.HTTPStatusError / RequestError
+        except Exception:  # noqa: BLE001 — not an httpx error, or no request
+            continue
+        if isinstance(host, str) and host:
+            return host
+    return None
+
+
 def _header(e: BaseException, name: str) -> str | None:
     headers = getattr(getattr(e, "response", None), "headers", None) or {}
     try:
@@ -675,24 +983,29 @@ def _header(e: BaseException, name: str) -> str | None:
     return None
 
 
+def _header_seconds(e: BaseException, name: str) -> float | None:
+    """A header's value as a finite, non-negative number, else None ('nan',
+    'inf', '-5' and dates are ignored)."""
+    raw = _header(e, name)
+    try:
+        value = float(raw) if raw is not None else None
+    except ValueError:
+        return None
+    return value if value is not None and math.isfinite(value) and value >= 0 else None
+
+
 def rate_limit_reset(e: BaseException) -> float | None:
     """Epoch seconds at which a 429'd request may be retried, from
-    RateLimit-Reset (epoch seconds) or Retry-After (delta seconds)."""
+    RateLimit-Reset (epoch seconds) or Retry-After (delta seconds). Values
+    that are not finite, non-negative numbers are ignored."""
     now = time.time()
-    reset = _header(e, "ratelimit-reset")
-    try:
-        if reset is not None:
-            value = float(reset)
-            # Some servers send a delta here; treat small values as one.
-            return value if value > 1e9 else now + value
-    except ValueError:
-        pass
-    after = _header(e, "retry-after")
-    try:
-        if after is not None:
-            return now + float(after)
-    except ValueError:
-        pass
+    value = _header_seconds(e, "ratelimit-reset")
+    if value is not None:
+        # Some servers send a delta here; treat small values as one.
+        return value if value > 1e9 else now + value
+    value = _header_seconds(e, "retry-after")
+    if value is not None:
+        return now + value
     return None
 
 
@@ -702,7 +1015,7 @@ def _is_transient_error(e: BaseException) -> bool:
     from atproto_client.exceptions import NetworkError
 
     chain = _chain(e)
-    if any(isinstance(x, (ResponseTooLarge, ssl.SSLError)) for x in chain):
+    if any(isinstance(x, (ResponseTooLarge, DeadlineExceeded, ssl.SSLError)) for x in chain):
         return False
     code = status_of(e)
     if code is not None:
@@ -710,24 +1023,40 @@ def _is_transient_error(e: BaseException) -> bool:
     return any(isinstance(x, (NetworkError, httpx.TransportError, OSError, TimeoutError)) for x in chain)
 
 
-def with_retry(fn, *, what: str = "request", retry_server_errors: bool = True):
+def _may_sleep(wait: float, host: str, e: BaseException) -> bool:
+    """May with_retry sleep ``wait`` seconds before retrying for ``host``?
+    Raises DeadlineExceeded when the current time_budget can't cover it."""
+    left = budget_left()
+    if left is not None and wait >= left:
+        raise DeadlineExceeded(_budget_message(f"retry against {host or 'the server'}")) from e
+    return _take_budget(wait, host)
+
+
+def with_retry(fn, *, what: str = "request", retry_server_errors: bool = True, host: str | None = None):
     """Call ``fn()``; on 429 wait for the server's reset (at most
     MAX_RATE_LIMIT_WAITS times, MAX_RATE_LIMIT_WAIT_S each, within the
-    process-wide RETRY_BUDGET_S), and retry network errors (and 5xx, unless
-    ``retry_server_errors`` is False) twice with 1-4 s jitter. Re-raises the
-    last error once the attempts or the budget are spent."""
+    host's RETRY_BUDGET_S and the current time_budget), and retry network
+    errors (and 5xx, unless ``retry_server_errors`` is False) twice with
+    1-4 s jitter. Waits are charged to ``host`` (default: the host the
+    failed request went to). Re-raises the last error once the attempts or
+    the budget are spent; DeadlineExceeded and ResponseTooLarge are never
+    retried."""
     rate_waits = transient = 0
     while True:
+        _last_host.value = None
         try:
             return fn()
-        except ResponseTooLarge:
+        except (ResponseTooLarge, DeadlineExceeded):
             raise
         except Exception as e:
             code = status_of(e)
+            charged = host or getattr(_last_host, "value", None) or _host_of_error(e) or ""
             if code == 429 and rate_waits < MAX_RATE_LIMIT_WAITS:
                 reset = rate_limit_reset(e)
                 wait = min(max((reset - time.time()) if reset else 1.0, 0.0), MAX_RATE_LIMIT_WAIT_S)
-                if not _take_budget(wait):
+                if not math.isfinite(wait):
+                    wait = MAX_RATE_LIMIT_WAIT_S
+                if not _may_sleep(wait, charged, e):
                     raise
                 rate_waits += 1
                 _sleep(wait)
@@ -739,7 +1068,7 @@ def with_retry(fn, *, what: str = "request", retry_server_errors: bool = True):
                 and (retry_server_errors or code is None)
             ):
                 wait = random.uniform(1.0, 4.0)
-                if not _take_budget(wait):
+                if not _may_sleep(wait, charged, e):
                     raise
                 transient += 1
                 _sleep(wait)
@@ -754,18 +1083,40 @@ def host_slot(pds: str):
     host = urlsplit(pds).hostname or pds
     with _host_slots_lock:
         sem = _host_slots.setdefault(host, threading.Semaphore(HOST_CONCURRENCY))
-    with sem:
+    acquire_within_budget(sem, f"waiting for a connection slot to {host}")
+    try:
         yield
+    finally:
+        sem.release()
+
+
+_page_cap: contextvars.ContextVar[int | None] = contextvars.ContextVar("consentvid_page_cap", default=None)
+
+
+@contextlib.contextmanager
+def page_cap(pages: int):
+    """Within the block, list_all reads at most ``pages`` pages (a caller
+    that needs only a few records, e.g. signals' AI-preference overrides)."""
+    token = _page_cap.set(pages)
+    try:
+        yield
+    finally:
+        _page_cap.reset(token)
 
 
 def list_all(client, did: str, collection: str, *, max_pages: int = MAX_PAGES) -> list:
     """Every record of ``collection`` in ``did``'s repo, via listRecords.
 
-    The PDS is untrusted: a repeated cursor, more than ``max_pages`` pages or a
-    page longer than requested raises ConsentVidError instead of looping or
-    growing without bound."""
+    The PDS is untrusted: a repeated cursor, more than ``max_pages`` pages
+    (or the enclosing page_cap's) or a page longer than requested raises
+    ConsentVidError instead of looping or growing without bound. Each page
+    is read within the current time_budget, if any."""
+    cap = _page_cap.get()
+    if cap is not None:
+        max_pages = min(max_pages, cap)
     out, cursor, seen = [], None, set()
     for _ in range(max_pages):
+        check_budget(f"listRecords of {collection}")
         params = {"repo": did, "collection": collection, "limit": PAGE_LIMIT}
         if cursor:
             params["cursor"] = cursor

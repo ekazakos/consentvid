@@ -14,7 +14,7 @@ used ``cr:consentReceipt``/``cr:atUri``; readers accept both.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, datetime
 
 from consentvid import __version__
 from consentvid.records import mime_for, normalize_dt
@@ -142,11 +142,36 @@ def _file_object(clip: Clip) -> dict | None:
     }
 
 
+def _metadata_statement(clips: list[Clip]) -> str:
+    """What can truthfully be said about embedded metadata: no record says
+    whether its clip was stripped (P-12)."""
+    posts = sum((c.video.get("storageRef") or {}).get("kind") == "bsky" for c in clips)
+    text = (
+        "ConsentVid's tools strip identifying container metadata (location, device) from uploaded files "
+        "by default, but a contributor can opt out, and no record states whether its clip was stripped: "
+        "treat embedded metadata as possibly present."
+    )
+    if posts:
+        text += (
+            f" {posts} of {len(clips)} clip(s) are Bluesky post videos, published as posted: they are "
+            "checked for such metadata when registered, not stripped."
+        )
+    return text
+
+
 def build_manifest(
-    clips: list[Clip], *, name: str, description: str | None = None, version: str = "1.0.0"
+    clips: list[Clip],
+    *,
+    name: str,
+    description: str | None = None,
+    version: str = "1.0.0",
+    dispute_note: str | None = None,
 ) -> tuple[dict, list[Clip]]:
-    """Returns (manifest, clips skipped because their bytes aren't public)."""
-    today = date.today().isoformat()
+    """Returns (manifest, clips skipped because their bytes aren't public).
+    ``dispute_note`` (disputes.DisputeList.note or disputes.OFF_NOTE) is
+    added to rai:dataReleaseMaintenancePlan: whether the project's dispute
+    list was applied, and its version."""
+    today = datetime.now(UTC).date().isoformat()
     distribution, skipped = [], []
     for clip in clips:
         fo = _file_object(clip)
@@ -195,14 +220,15 @@ def build_manifest(
         "rai:dataCollectionType": ["Crowdsourced"],
         "rai:personalSensitiveInformation": (
             f"Modalities consented: {', '.join(modalities) or 'none'}. Clips may show faces "
-            "and voices; contributors consented per clip. Identifying container metadata "
-            "(location, device) is stripped at upload by default."
+            "and voices; contributors consented per clip. " + _metadata_statement(used)
         ),
         "rai:dataReleaseMaintenancePlan": (
-            "Consent can be withdrawn at any time by deleting the receipt. Consumers MUST run "
-            "`consentvid resync <manifest>` before each use; it cryptographically verifies "
-            "every receipt against the contributor's repository and drops revoked, expired "
-            "or modified clips."
+            "Consent can be withdrawn at any time by deleting the receipt. Before each use, "
+            "consumers MUST run `consentvid resync <manifest> --write <clean manifest>` and use "
+            "only the clean manifest it writes: it cryptographically verifies every receipt "
+            "against the contributor's repository and leaves out revoked, expired, modified "
+            "or unverifiable clips. Without --write, resync only reports and drops nothing "
+            "(add --check to exit 1 when any clip must be dropped)."
         ),
         "rai:dataUseCases": [
             f"Purposes granted by at least one clip: {', '.join(purposes) or 'none'}",
@@ -215,4 +241,6 @@ def build_manifest(
             "ConsentVid does not yet verify capture-time provenance."
         ),
     }
+    if dispute_note:
+        manifest["rai:dataReleaseMaintenancePlan"] += " " + dispute_note
     return manifest, skipped

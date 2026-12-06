@@ -3,17 +3,46 @@ name = "consentvid"
 dynamic = ["version"]
 description = "Consent-first video dataset platform on ATproto"
 readme = "README.md"
-requires-python = ">=3.11,<3.14"  # atproto SDK has a circular import on 3.14
+requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
+keywords = ["atproto", "bluesky", "consent", "video", "dataset", "c2pa", "croissant"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
-    "atproto>=0.0.65,<0.1",
+    # >= 0.0.72: login(fetch_bsky_profile=False), which restores a saved session
+    # without a request. (Releases before 0.0.70 also cap cryptography below 47.)
+    "atproto>=0.0.72,<0.1",
+    # Imported directly (identity: pinned-address transport; records: DAG-CBOR and CIDs).
+    "httpx>=0.27",
+    "httpcore>=1.0",
+    # >= 3.3.2: the oldest release whose DAG-CBOR and CID decoding (what it accepts,
+    # and the errors it raises) matches what verify and validate are tested against.
+    "libipld>=3.3.2",
     "click>=8.1",
     "python-dotenv>=1.0",
     # >= 14: websockets.connect raises InvalidStatus carrying the HTTP body,
     # which is how a Jetstream v2 CursorTooOld rejection is recognised.
-    "websockets>=14.0",
-    "dnspython>=2.9",
+    # >= 17.4: recv() rejects messages split into thousands of frames (memory
+    # exhaustion by a hostile server; the Jetstream reader is that code path).
+    "websockets>=17.4",
+    # >= 2.9.2: GHSA-vvf4-9x63-8xvv (handle resolution reads DNS TXT records).
+    "dnspython>=2.9.2",
+    # Signature checks on repo commits (via atproto); >= 50 for current OpenSSL fixes.
+    "cryptography>=50",
     # TLS trust path for plc.directory / PDS reads (resync's trusted root):
     # GHSA-6q48-6c7w-9gw2 (compromised emSign intermediates) fixed in 2026.10.18.
     "certifi>=2026.10.18",
@@ -30,18 +59,36 @@ peertube = ["httpx>=0.27"]
 # CVE-2026-34712 (Adobe APSB26-61: DoS on crafted input; resync/read-c2pa parse
 # untrusted files). c2pa_embed also refuses older SDKs at run time.
 c2pa = ["c2pa-python>=0.32.11", "cryptography>=50"]
+
+[project.urls]
+Homepage = "https://consentvid.org"
+Repository = "https://github.com/ekazakos/consentvid"
+Issues = "https://github.com/ekazakos/consentvid/issues"
+
+# Development tools (PEP 735): not part of the published package.
+#   pip install -e ".[r2,ipfs,c2pa]" --group dev
+[dependency-groups]
 dev = [
-    "consentvid[r2,ipfs,c2pa]",
-    "mlcroissant>=1.0",
-    "pytest>=8",
-    "ruff>=0.6",
+    # < 1.0.3 rejects the manifest's nested records.
+    "mlcroissant>=1.0.3",
+    # >= 9: the [tool.pytest] table below. 9.0.3 fixes CVE-2025-71176.
+    "pytest>=9.0.3",
+    "ruff>=0.17",
 ]
+
+# uv (the locked development and CI environment, uv.lock): a release is used
+# only once it has been public for a week, so a compromised or broken release
+# is usually withdrawn before it gets here. Security fixes newer than that
+# need a per-package exception (exclude-newer-package).
+[tool.uv]
+exclude-newer = "7 days"
+build-constraint-dependencies = ["setuptools==84.2.1"]
 
 [project.scripts]
 consentvid = "consentvid.cli:main"
 
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.dynamic]
@@ -53,19 +100,40 @@ where = ["src"]
 [tool.setuptools.package-data]
 consentvid = ["schemas/*.json"]
 
-[tool.pytest.ini_options]
+[tool.pytest]
 testpaths = ["tests"]
+# Unknown markers and config keys, duplicate parameter ids and unexpectedly
+# passing xfails are errors.
+strict = true
 filterwarnings = ["ignore::DeprecationWarning:rdflib.*"]
 markers = ["network: talks to the live ATproto network (deselect with -m 'not network')"]
 
 [tool.ruff]
 line-length = 110
-target-version = "py311"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP"]
-ignore = ["E501", "B008"]
+select = [
+    "E", "F", "W", "I", "B", "UP",
+    "ASYNC", "BLE", "C4", "DTZ", "FURB", "G", "LOG", "PERF", "PLE", "PLW", "RET", "RUF", "SIM",
+]
+ignore = [
+    "E501",
+    "B008",
+    # Ambiguous-Unicode checks: the look-alike characters are the subject matter.
+    "RUF001", "RUF002", "RUF003",
+    # dict(a=1) reads well for keyword-shaped test data.
+    "C408",
+    # A run of `if ...: errors.append(...)` checks is clearer than extend() calls.
+    "PERF401",
+    # Module-level counters and rebinding a loop variable to its cleaned-up value are deliberate.
+    "PLW0603", "PLW2901",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Bidirectional and zero-width characters are deliberate test data.
+# Test doubles keep state in class attributes; a naive datetime is a rejected input under test.
+"tests/*" = ["PLE2502", "PLE2515", "RUF012", "DTZ001"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["consentvid", "conftest"]

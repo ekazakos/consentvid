@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: https://video.bsky.app https://video.cdn.bsky.app; media-src blob:; connect-src 'self' https:; form-action 'none'; base-uri 'none'; object-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: https://video.bsky.app https://video.cdn.bsky.app; media-src blob:; connect-src 'self' https:; form-action 'none'; base-uri 'none'; object-src 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
 <meta name="referrer" content="no-referrer">
 <title>Give consent for a video · consentvid</title>
 <meta name="description" content="Sign in with Bluesky, choose your video posts or upload a video, and sign a consent record you can withdraw.">
@@ -12,8 +12,10 @@
 <link rel="preload" href="../fonts/Jersey25.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="../fonts/IBMPlexSans-400-normal-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="../fonts/DepartureMono.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="icon" type="image/svg+xml" href="../favicon.svg">
+<link rel="icon" type="image/svg+xml" href="../favicon.svg?v=2">
 <link rel="stylesheet" href="app.css">
+<noscript><link rel="stylesheet" href="noscript.css"></noscript>
+<script src="frame.js"></script>
 <script type="module" src="app.js"></script>
 </head>
 <body>
@@ -43,8 +45,8 @@
     <div class="app-intro">
       <h1 class="app-h">Give consent for a video</h1>
       <p class="lede">Choose videos you posted on Bluesky, or upload a file without posting it, and sign a consent record,
-        kept in your own account, stating how they may be used. Withdraw here at any time; for a Bluesky post, deleting
-        the post also works.</p>
+        kept in your own account, stating how they may be used. Withdraw here at any time. Deleting a Bluesky post also takes its video
+        out of datasets that re-check, but your consent and video records stay public until you withdraw here.</p>
       <p class="lede-2">Withdrawing stops new use. It does not reach models already trained, and existing copies are not
         deleted automatically: the terms require dataset users to delete withdrawn clips when they next run resync.</p>
     </div>
@@ -68,11 +70,12 @@
         </div>
       </form>
       <p id="deeplink-note" class="muted small" hidden></p>
-      <p class="si-text">You’ll be sent to your own Bluesky server to approve. This page asks only for permission to
+      <p class="si-text">To find your server, the page first asks Bluesky’s public API about the handle you type.
+        You’ll then be sent to your own Bluesky server to approve. This page asks only for permission to
         add and remove its own consent and video records in your account, and to upload video files to it.</p>
       <details class="tech">
         <summary id="scope-h">The exact permission</summary>
-        <pre class="scope" aria-labelledby="scope-h"><code><span class="sc">atproto</span><span class="sp"> </span><span class="sc">repo:org.consentvid.videoV2<wbr>?action=create<wbr>&amp;action=delete</span><span class="sp"> </span><span class="sc">repo:org.consentvid.consentV2<wbr>?action=create<wbr>&amp;action=delete</span><span class="sp"> </span><span class="sc">blob:video/*</span></code></pre>
+        <pre class="scope" aria-labelledby="scope-h"><code><span class="sc">atproto</span><span class="sp"> </span><span class="sc">repo:org.consentvid.videoV2<wbr>?action=create<wbr>&amp;action=delete</span><span class="sp"> </span><span class="sc">repo:org.consentvid.consentV2<wbr>?action=create<wbr>&amp;action=delete</span><span class="sp"> </span><span class="sc">repo:org.consentvid.video<wbr>?action=delete</span><span class="sp"> </span><span class="sc">repo:org.consentvid.consent<wbr>?action=delete</span><span class="sp"> </span><span class="sc">blob:video/*</span></code></pre>
         <p class="small">If your server cannot grant these, the page asks you first before requesting the broader
           <span class="mono">atproto transition:generic</span>, which covers more than this page needs, including
           posting, following and deleting. This page writes only <span class="mono">org.consentvid.*</span> records
@@ -83,7 +86,7 @@
     <aside class="si-side" aria-labelledby="side-h">
       <p class="side-h" id="side-h">What signing writes to your account</p>
       <div class="mini">
-        <div class="rec rec-v"><code class="nsid"><span>org.consentvid.</span>videoV2</code><span class="rec-d">title, description, tags, languages; content hash, size, duration, width and height, file type; content labels; a pointer to the video</span></div>
+        <div class="rec rec-v"><code class="nsid"><span>org.consentvid.</span>videoV2</code><span class="rec-d">title (shown for you to edit), tags, content labels; for a post, its languages and a link to it; content hash, size, duration, width and height, file type; a pointer to the video; the time of signing</span></div>
         <div class="rec rec-c"><code class="nsid"><span>org.consentvid.</span>consentV2</code><span class="rec-d">your consent terms and attestations; the time of signing</span></div>
       </div>
       <p class="small">Both are public and carry your account’s identifier. File names are never written.</p>
@@ -111,8 +114,11 @@
       <div id="panel-upload" role="group" aria-labelledby="tab-upload" hidden>
         <p class="muted small">The video is stored on your own Bluesky server and is not posted to your feed. It is still
           public: anyone can download it from your server, and datasets link to it. Up to 300 MB each; some servers
-          accept less. For MP4 and MOV files, location, device and other identifying metadata is removed in your browser
-          before upload, without re-encoding; what the picture and sound show stays. Withdrawing deletes the records,
+          accept less. For MP4 and MOV files (H.264, HEVC, AV1 or VP9 video; AAC, MP3 or Opus sound), your browser rebuilds the file
+          before upload, without re-encoding: location, device, owner and time metadata and other tracks are removed, and so
+          are the metadata units inside H.264, HEVC and AV1 frames; VP9 frames and the sound data are kept as they are,
+          and what the picture and sound show stays. Other files are refused unless you choose to
+          upload one unchanged. Withdrawing deletes the records,
           after which your server can delete the file.</p>
         <label id="drop" class="drop">
           <input id="file" type="file" accept="video/*" multiple class="sr-only">
@@ -126,6 +132,14 @@
       <h2 class="sheet-h">Your uploaded videos</h2>
       <p class="muted small">Videos in consentvid that aren’t Bluesky posts (uploaded here or with the command-line tool).</p>
       <ul id="others" class="posts"></ul>
+    </div>
+
+    <div id="records-card" class="card sheet" hidden>
+      <h2 class="sheet-h">Other records in your account</h2>
+      <p class="muted small">consentvid records not shown above: for posts that were deleted or are not loaded yet,
+        consents whose video record is missing, and records in the older format (version 1). They stay public until
+        you withdraw them.</p>
+      <ul id="records" class="posts"></ul>
     </div>
 
     <form id="terms" class="card sheet" novalidate>
@@ -185,14 +199,14 @@
       <h2 class="sheet-h"><span class="n">4</span> Review and sign</h2>
       <div id="summary">Choose at least one video and your terms.</div>
       <ul id="errors" class="errors" hidden></ul>
-      <label class="check" id="keep-metadata-row" hidden><input type="checkbox" id="keep-metadata">
-        Include anyway: keep videos unchanged when their identifying metadata can’t be removed here. Not recommended.</label>
       <button id="sign" class="btn primary" type="button" disabled>Sign consent</button>
+      <p id="sign-note" class="small wstatus" role="status"></p>
+      <p id="scope-note" class="small muted" hidden></p>
       <ol id="log" class="log" aria-live="polite"></ol>
       <details id="sum-side" class="sum-side" open>
         <summary class="side-h">What will be written, per video</summary>
         <div class="mini">
-          <div class="rec rec-v"><code class="nsid"><span>org.consentvid.</span>videoV2</code><span class="rec-d">title, description, tags, languages; content hash, size, duration, width and height, file type; content labels; a pointer to the video</span></div>
+          <div class="rec rec-v"><code class="nsid"><span>org.consentvid.</span>videoV2</code><span class="rec-d">title (shown for you to edit), tags, content labels; for a post, its languages and a link to it; content hash, size, duration, width and height, file type; a pointer to the video; the time of signing</span></div>
           <div class="rec rec-c"><code class="nsid"><span>org.consentvid.</span>consentV2</code><span class="rec-d">your consent terms and attestations; the time of signing</span></div>
         </div>
         <p class="small">Both are public and carry your account’s identifier. File names are never written.</p>
@@ -205,7 +219,7 @@
 <footer class="foot">
   <div class="wrap">
     <p class="foot-l"><span class="wm" role="img" aria-label="consentvid"><img src="../logo-small.svg" alt="" width="228" height="138"></span></p>
-    <p>Code under Apache-2.0 · data use governed by each clip’s consent and the <a href="../license.html">terms of use</a> · <a href="../#schemas">Schemas</a> · <a href="https://github.com/ekazakos/consentvid">Code</a> · <a href="mailto:evangelos.kazakos@cvut.cz">Contact</a></p>
+    <p>Code under Apache-2.0 · data use governed by each clip’s consent and the <a href="../license.html">terms of use</a> · <a href="../privacy.html">Privacy</a> · <a href="../#schemas">Schemas</a> · <a href="https://github.com/ekazakos/consentvid">Code</a> · <a href="mailto:evangelos.kazakos@cvut.cz">Contact</a></p>
     <p class="muted">Your consent is a public, signed record in your own account, readable by anyone. Anyone can build a dataset from public consent records, and consentvid does not choose who does. Nothing technical enforces your terms; dataset builders are bound by the terms of use.</p>
     <p class="muted">This page talks to your own server, to Bluesky’s public API and video CDN, and to the PLC directory (plc.directory) or your did:web domain to find your server.</p>
   </div>

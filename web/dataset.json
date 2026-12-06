@@ -46,7 +46,7 @@
     "transform": "cr:transform"
   },
   "@type": "sc:Dataset",
-  "name": "consentvid-ekazakos-bsky-social-2026-11-01",
+  "name": "consentvid-2026-11-01",
   "description": "ILLUSTRATIVE EXAMPLE: the records this sample references have since been withdrawn, so `consentvid resync` drops every clip in it (as it must). Consent-first video dataset of 1 clip(s) from 1 contributor(s), built with ConsentVid 0.1.0. Every clip carries a signed ATproto consent receipt stating the permitted purposes, model classes and modalities.",
   "conformsTo": "http://mlcommons.org/croissant/1.0",
   "version": "1.0.0",
@@ -54,11 +54,11 @@
   "isLiveDataset": true,
   "license": "https://consentvid.org/license.html",
   "url": "https://consentvid.org",
-  "citeAs": "consentvid-ekazakos-bsky-social-2026-11-01 (2026-11-01). ConsentVid dataset. https://consentvid.org",
+  "citeAs": "consentvid-2026-11-01 (2026-11-01). ConsentVid dataset. https://consentvid.org",
   "creator": [
     {
       "@type": "sc:Person",
-      "name": "ekazakos.bsky.social",
+      "name": "did:plc:u73ld57pmwsta45y45uitdfi",
       "identifier": "did:plc:u73ld57pmwsta45y45uitdfi",
       "sameAs": "at://did:plc:u73ld57pmwsta45y45uitdfi"
     }
@@ -107,8 +107,8 @@
   "rai:dataCollectionType": [
     "Crowdsourced"
   ],
-  "rai:personalSensitiveInformation": "Modalities consented: audio, video. Clips may show faces and voices; contributors consented per clip. Identifying container metadata (location, device) is stripped at upload by default.",
-  "rai:dataReleaseMaintenancePlan": "Consent can be withdrawn at any time by deleting the receipt. Consumers MUST run `consentvid resync <manifest>` before each use; it cryptographically verifies every receipt against the contributor's repository and drops revoked, expired or modified clips.",
+  "rai:personalSensitiveInformation": "Modalities consented: audio, video. Clips may show faces and voices; contributors consented per clip. ConsentVid's tools strip identifying container metadata (location, device) from uploaded files by default, but a contributor can opt out, and no record states whether its clip was stripped: treat embedded metadata as possibly present.",
+  "rai:dataReleaseMaintenancePlan": "Consent can be withdrawn at any time by deleting the receipt. Before each use, consumers MUST run `consentvid resync <manifest> --write <clean manifest>` and use only the clean manifest it writes: it cryptographically verifies every receipt against the contributor's repository and leaves out revoked, expired, modified or unverifiable clips. Without --write, resync only reports and drops nothing (add --check to exit 1 when any clip must be dropped).",
   "rai:dataUseCases": [
     "Purposes granted by at least one clip: evaluation, training",
     "Model classes granted by at least one clip: academic, openWeights",

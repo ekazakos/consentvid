@@ -8,11 +8,12 @@
   "scripts": {
     "test": "node --test \"test/*.test.js\"",
     "dev": "wrangler dev --test-scheduled",
-    "deploy": "wrangler deploy",
-    "migrate": "wrangler d1 migrations apply consentvid-bot --remote",
+    "check-lock-age": "node ../.github/check_lock_age.mjs package-lock.json 7",
+    "deploy": "node ../.github/check_lock_age.mjs package-lock.json 7 && wrangler deploy",
+    "migrate": "node ../.github/check_lock_age.mjs package-lock.json 7 && wrangler d1 migrations apply consentvid-bot --remote",
     "setup-profile": "node scripts/setup.mjs"
   },
   "devDependencies": {
-    "wrangler": "4.149.0"
+    "wrangler": "4.171.0"
   }
 }

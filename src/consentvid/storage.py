@@ -19,9 +19,14 @@ and a ``storageRef`` pointer; the bytes live wherever the contributor chooses.
 
 Uploaders return the string for ``storageRef.value``; ``public_url`` turns a
 ``storageRef`` back into a URL for manifests; ``delete_bytes`` removes the
-bytes where the backend allows it, and only when the storageRef is exactly the
-content-addressed object this clip's upload would have created (records come
-from a PDS, which is untrusted, and must never steer a delete elsewhere).
+bytes where the backend allows it, and only when the storageRef is exactly
+this clip's own object (records come from a PDS, which is untrusted, and must
+never steer a delete elsewhere): the content-addressed R2 key, a PeerTube
+video carrying this clip's marker, or an IPFS CID that this tool pinned for
+this contentHash (a 0600 ledger in CONSENTVID_HOME remembers which).
+
+Uploads never carry the local file name (camera names encode the capture
+time and device): the services see ``video.<ext>``.
 
 ``--delete-bytes`` assumes the bucket / pinning account / PeerTube channel is
 yours alone: on storage shared by several contributors, identical bytes share
@@ -35,15 +40,19 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from consentvid.errors import ConfigError, ConsentVidError
+from consentvid.paths import secure_dir, write_private
 from consentvid.records import https_url_error, is_ipfs_cid, mime_for
 
 UPLOAD_KINDS = ("r2", "ipfs", "peertube")
 _CONTENT_HASH_RE = re.compile(r"sha256-[0-9a-f]{64}")
 _PEERTUBE_SHORT_RE = re.compile(r"[A-Za-z0-9-]{8,40}")
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+# Per network operation (connect, each read/write), not in total: a large
+# upload may take longer, but a stalled server never hangs us forever.
+_UPLOAD_TIMEOUT_S = 300.0
 
 
 @dataclass(frozen=True)
@@ -52,11 +61,35 @@ class Upload:
     created: bool  # False if the object already existed (we must not delete it on cleanup)
 
 
+def redact_url(url) -> str:
+    """``url`` as it may be shown in a message or log: a user name and
+    password become '***@', the query and fragment are dropped (either can
+    carry a token)."""
+    try:
+        u = urlsplit(str(url))
+        netloc = u.netloc
+        if "@" in netloc:
+            netloc = "***@" + netloc.rsplit("@", 1)[1]
+        return urlunsplit((u.scheme, netloc, u.path, "", ""))
+    except ValueError:
+        return "(unparseable URL)"
+
+
+def _has_userinfo(url: str) -> bool:
+    try:
+        return "@" in urlsplit(url).netloc
+    except ValueError:
+        return False
+
+
 def require_https(name: str, url: str) -> str:
     """Credentials and uploads only go to https:// endpoints. Plain http is
     allowed for localhost only, and only when CONSENTVID_ALLOW_INSECURE=1 is
-    set in the real environment (never from an env file)."""
-    if https_url_error(url) is None:
+    set in the real environment (never from an env file). A user name or
+    password in the URL is refused (it would be sent, and printed in
+    errors); messages show the URL redacted."""
+    problem = https_url_error(url)
+    if problem is None:
         return url
     try:
         u = urlsplit(url)
@@ -67,10 +100,13 @@ def require_https(name: str, url: str) -> str:
         u is not None
         and u.scheme == "http"
         and host in _LOOPBACK_HOSTS
+        and not _has_userinfo(url)
         and os.environ.get("CONSENTVID_ALLOW_INSECURE") == "1"
     ):
         return url
-    raise ConfigError(f"{name} must be an https:// URL (got {url!r})")
+    if isinstance(url, str) and _has_userinfo(url):
+        problem = "must not contain credentials (user@host)"
+    raise ConfigError(f"{name} {problem} (got {redact_url(url)!r})")
 
 
 def _env(name: str, default: str | None = None) -> str:
@@ -84,7 +120,9 @@ def _httpx():
     try:
         import httpx
     except ImportError as e:
-        raise ConfigError('httpx is required for this backend: pip install "consentvid[ipfs]"') from e
+        raise ConfigError(
+            'httpx is required for this backend: in a checkout of the repository, pip install -e ".[ipfs]"'
+        ) from e
     return httpx
 
 
@@ -158,34 +196,42 @@ def upload(kind: str, path: Path, *, content_hash: str, title: str) -> Upload:
     if kind == "r2":
         return upload_to_r2(path, content_hash)
     if kind == "ipfs":
-        return add_to_ipfs(path)
+        return add_to_ipfs(path, content_hash)
     return Upload(upload_to_peertube(path, title, content_hash), True)
 
 
-def delete_bytes(storage_ref: dict, content_hash: str) -> str:
-    """Remove the bytes behind a storageRef where possible. Returns a
-    human-readable description of what happened. Raises ConsentVidError when
-    the storageRef is not exactly this clip's own object."""
+def _upload_name(path: Path) -> str:
+    """The file name a storage service sees: never the local one (camera
+    names like PXL_20261106_101530123.mp4 encode the capture time)."""
+    return f"video{Path(path).suffix.lower()}"
+
+
+def delete_bytes(storage_ref: dict, content_hash: str) -> tuple[bool, str]:
+    """Remove the bytes behind a storageRef where possible. Returns (deleted,
+    a human-readable description of what happened): deleted is False when
+    this tool can't delete them (self-hosted, a post, a PDS blob, local).
+    Raises ConsentVidError when the storageRef is not exactly this clip's
+    own object."""
     kind, value = storage_ref.get("kind"), storage_ref.get("value", "")
     if not isinstance(value, str):
         raise ConsentVidError("storageRef.value is not a string; not deleting")
     if kind == "r2":
-        return _delete_r2(value, content_hash)
+        return True, _delete_r2(value, content_hash)
     if kind == "ipfs":
-        return _unpin_ipfs(value.removeprefix("ipfs://"))
+        return True, _unpin_ipfs(value.removeprefix("ipfs://"), content_hash)
     if kind == "peertube":
-        return _delete_peertube(value, content_hash)
+        return True, _delete_peertube(value, content_hash)
     if kind == "url":
-        return f"bytes at {value} are self-hosted: delete them yourself"
+        return False, f"bytes at {value} are self-hosted: delete them yourself"
     if kind == "pds":
-        return (
+        return False, (
             "the bytes are a blob in your own PDS: it deletes them once no record references "
             "them any more (deleting this video record does that)"
         )
     if kind == "bsky":
         post = (storage_ref.get("post") or {}).get("uri")
-        return f"the bytes are your Bluesky post's video: delete the post ({post}) on Bluesky to remove them"
-    return "nothing to delete (local)"
+        return False, f"the bytes are your Bluesky post's video: delete the post ({post}) on Bluesky to remove them"
+    return False, "nothing to delete (local)"
 
 
 # ------------------------------------------------------------------- r2 ------
@@ -195,10 +241,10 @@ def _r2():
     try:
         import boto3
     except ImportError as e:
-        raise ConfigError('boto3 is required for R2: pip install "consentvid[r2]"') from e
+        raise ConfigError('boto3 is required for R2: in a checkout of the repository, pip install -e ".[r2]"') from e
     return boto3.client(
         "s3",
-        endpoint_url=_env("CONSENTVID_R2_ENDPOINT"),
+        endpoint_url=require_https("CONSENTVID_R2_ENDPOINT", _env("CONSENTVID_R2_ENDPOINT")),
         aws_access_key_id=_env("CONSENTVID_R2_ACCESS_KEY_ID"),
         aws_secret_access_key=_env("CONSENTVID_R2_SECRET_ACCESS_KEY"),
         region_name="auto",
@@ -222,7 +268,7 @@ def upload_to_r2(local_path: Path, content_hash: str) -> Upload:
     created = False
     try:
         s3.head_object(Bucket=bucket, Key=key)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         # Only a definite "not found" means the object is ours to create (and
         # to delete again if the record write fails). A 403/5xx/timeout says
         # nothing about whether someone else's object is there: stop.
@@ -267,14 +313,82 @@ def _delete_r2(url: str, content_hash: str) -> str:
 # ------------------------------------------------------------------ ipfs -----
 
 
-def add_to_ipfs(local_path: Path) -> Upload:
+def _kubo_api() -> str:
+    """CONSENTVID_IPFS_API, without credentials in it (they would be sent
+    and printed in errors)."""
+    api = os.environ.get("CONSENTVID_IPFS_API")
+    if not api:
+        raise ConfigError("IPFS is not configured: set CONSENTVID_PINATA_JWT or CONSENTVID_IPFS_API")
+    if _has_userinfo(api):
+        raise ConfigError(
+            f"CONSENTVID_IPFS_API must not contain credentials (user@host) (got {redact_url(api)!r})"
+        )
+    # The clip is POSTed here: https, or plain http to a node on this
+    # machine only (Kubo's own default, http://127.0.0.1:5001). A remote
+    # http:// node would receive the upload in clear (R2C-06c).
+    try:
+        u = urlsplit(api)
+        loopback_http = u.scheme == "http" and u.hostname in _LOOPBACK_HOSTS
+    except ValueError:
+        loopback_http = False
+    if not loopback_http and https_url_error(api) is not None:
+        raise ConfigError(
+            "CONSENTVID_IPFS_API must be an https:// URL, or http:// to a node on this machine "
+            f"(localhost, 127.0.0.1, ::1) (got {redact_url(api)!r})"
+        )
+    return api.rstrip("/")
+
+
+def _pin_ledger_path() -> Path:
+    return Path(os.environ.get("CONSENTVID_HOME", Path.home() / ".consentvid")) / "ipfs-pins.json"
+
+
+def _pin_ledger() -> dict[str, list[str]]:
+    """CID -> the contentHashes this tool pinned it for."""
+    try:
+        data = json.loads(_pin_ledger_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise ConsentVidError(f"can't read the IPFS pin ledger {_pin_ledger_path()}: {e}") from e
+    if not isinstance(data, dict):
+        raise ConsentVidError(f"the IPFS pin ledger {_pin_ledger_path()} is malformed")
+    return {k: [h for h in v if isinstance(h, str)] for k, v in data.items() if isinstance(v, list)}
+
+
+def _save_pin_ledger(ledger: dict[str, list[str]]) -> None:
+    path = _pin_ledger_path()
+    secure_dir(path.parent)
+    write_private(path, json.dumps({k: v for k, v in ledger.items() if v}, indent=1, sort_keys=True) + "\n")
+
+
+def _remember_pin(cid: str, content_hash: str) -> None:
+    ledger = _pin_ledger()
+    if content_hash not in ledger.setdefault(cid, []):
+        ledger[cid].append(content_hash)
+        _save_pin_ledger(ledger)
+
+
+def add_to_ipfs(local_path: Path, content_hash: str) -> Upload:
     """Add and pin a file; returns its CID and whether this call created the
     pin. Uses Pinata if CONSENTVID_PINATA_JWT is set, else the Kubo node at
     CONSENTVID_IPFS_API (which must be set explicitly).
 
-    ``created`` fails closed: it is True only when the service positively says
-    the pin is new (Pinata isDuplicate == false; Kubo pin/ls 'not pinned'
-    before the add), so a failed register never unpins someone else's pin."""
+    ``created`` is True when the pin is new: for Pinata, unless the response
+    says isDuplicate: true (the field is optional, see _add_to_ipfs); for
+    Kubo, only when pin/ls said 'not pinned' before the add, so a failed
+    register never unpins a pin the node already had.
+    A pin this call created is recorded in the pin ledger with
+    ``content_hash``: only such pins are ever unpinned (C-04)."""
+    if not _CONTENT_HASH_RE.fullmatch(content_hash or ""):
+        raise ConsentVidError(f"not a content hash: {content_hash!r}")
+    upload = _add_to_ipfs(local_path)
+    if upload.created:
+        _remember_pin(upload.value, content_hash)
+    return upload
+
+
+def _add_to_ipfs(local_path: Path) -> Upload:
     httpx = _httpx()
     jwt = os.environ.get("CONSENTVID_PINATA_JWT")
     if jwt:
@@ -282,25 +396,33 @@ def add_to_ipfs(local_path: Path) -> Upload:
             resp = httpx.post(
                 "https://api.pinata.cloud/pinning/pinFileToIPFS",
                 headers={"Authorization": f"Bearer {jwt}"},
-                files={"file": (local_path.name, f)},
+                files={"file": (_upload_name(local_path), f)},
                 data={"pinataOptions": json.dumps({"cidVersion": 1})},
-                timeout=None,
+                timeout=_UPLOAD_TIMEOUT_S,
             )
         resp.raise_for_status()
         body = resp.json()
-        return Upload(_checked_cid(body["IpfsHash"]), body.get("isDuplicate") is False)
-    api = os.environ.get("CONSENTVID_IPFS_API")
-    if not api:
-        raise ConfigError("IPFS is not configured: set CONSENTVID_PINATA_JWT or CONSENTVID_IPFS_API")
-    api = api.rstrip("/")
+        # Pinata's API reference lists isDuplicate as an optional boolean and
+        # shows it only as true (for content the account had already pinned);
+        # it does not say the field is sent for a new pin. So only an
+        # explicit true means "not ours": a missing field counts as a pin
+        # this call created, recorded in the ledger, so that a failed record
+        # write unpins it and `revoke --delete-bytes` can unpin it later
+        # (R2C-04). The cost of being wrong the other way is small: the CID
+        # is pinned in the user's own Pinata account, for these same bytes.
+        # Any value other than a boolean or null (a string, say) is not
+        # understood and fails closed: not ours.
+        duplicate = body.get("isDuplicate")
+        return Upload(_checked_cid(body["IpfsHash"]), duplicate is None or duplicate is False)
+    api = _kubo_api()
 
     def add(**extra):
         with local_path.open("rb") as f:
             resp = httpx.post(
                 f"{api}/api/v0/add",
                 params={"cid-version": "1", **extra},
-                files={"file": (local_path.name, f)},
-                timeout=None,
+                files={"file": (_upload_name(local_path), f)},
+                timeout=_UPLOAD_TIMEOUT_S,
             )
         resp.raise_for_status()
         return _checked_cid(json.loads(resp.text.strip().splitlines()[-1])["Hash"])
@@ -308,7 +430,9 @@ def add_to_ipfs(local_path: Path) -> Upload:
     try:
         cid = add(**{"only-hash": "true", "pin": "false"})  # the CID, without storing anything
     except httpx.ConnectError as e:
-        raise ConfigError(f"no IPFS node at {api}: run `ipfs daemon` or set CONSENTVID_PINATA_JWT") from e
+        raise ConfigError(
+            f"no IPFS node at {redact_url(api)}: run `ipfs daemon` or set CONSENTVID_PINATA_JWT"
+        ) from e
     created = False
     try:
         ls = httpx.post(f"{api}/api/v0/pin/ls", params={"arg": cid, "type": "recursive"}, timeout=60)
@@ -330,9 +454,18 @@ def _checked_cid(cid) -> str:
     return cid
 
 
-def _unpin_ipfs(cid: str) -> str:
+def _unpin_ipfs(cid: str, content_hash: str) -> str:
+    """Unpin ``cid`` only if this tool pinned it for ``content_hash``: a
+    CID says nothing checkable about the clip's sha256 (it is a UnixFS DAG
+    root), and the storageRef comes from an untrusted PDS."""
     if not is_ipfs_cid(cid):
         raise ConsentVidError(f"{cid!r} is not a CID; not unpinning")
+    ledger = _pin_ledger()
+    if content_hash not in ledger.get(cid, []):
+        raise ConsentVidError(
+            f"not unpinning {cid}: this tool has no record of pinning it for this clip ({content_hash}). "
+            "If it is yours, unpin it yourself."
+        )
     httpx = _httpx()
     jwt = os.environ.get("CONSENTVID_PINATA_JWT")
     if jwt:
@@ -342,11 +475,10 @@ def _unpin_ipfs(cid: str) -> str:
             timeout=60,
         )
     else:
-        api = os.environ.get("CONSENTVID_IPFS_API")
-        if not api:
-            raise ConfigError("IPFS is not configured: set CONSENTVID_PINATA_JWT or CONSENTVID_IPFS_API")
-        resp = httpx.post(f"{api.rstrip('/')}/api/v0/pin/rm", params={"arg": cid}, timeout=60)
+        resp = httpx.post(f"{_kubo_api()}/api/v0/pin/rm", params={"arg": cid}, timeout=60)
     resp.raise_for_status()
+    ledger[cid].remove(content_hash)
+    _save_pin_ledger(ledger)
     return (
         f"unpinned {cid}. Other IPFS nodes/gateways that fetched it may still "
         "serve copies — IPFS content cannot be reliably deleted"
@@ -360,7 +492,7 @@ def _peertube_session():
     """A logged-in client (the caller closes it) and the instance base URL."""
     httpx = _httpx()
     base = require_https("CONSENTVID_PEERTUBE_URL", _env("CONSENTVID_PEERTUBE_URL")).rstrip("/")
-    client = httpx.Client(base_url=base, timeout=None, follow_redirects=False)
+    client = httpx.Client(base_url=base, timeout=_UPLOAD_TIMEOUT_S, follow_redirects=False)
     try:
         oauth = client.get("/api/v1/oauth-clients/local").raise_for_status().json()
         token = (
@@ -414,7 +546,7 @@ def upload_to_peertube(local_path: Path, title: str, content_hash: str) -> str:
                     "privacy": os.environ.get("CONSENTVID_PEERTUBE_PRIVACY", "2"),
                     "support": _peertube_marker(content_hash),
                 },
-                files={"videofile": (local_path.name, f, mime_for(local_path) or "video/mp4")},
+                files={"videofile": (_upload_name(local_path), f, mime_for(local_path) or "video/mp4")},
             )
         resp.raise_for_status()
         short = resp.json()["video"]["shortUUID"]

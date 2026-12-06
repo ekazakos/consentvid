@@ -193,7 +193,8 @@ def test_public_url_and_url_matching():
         f"https://pds.example:8443/xrpc/com.atproto.sync.getBlob?did={ALICE}&cid={BLOB}",
     ):
         assert not bsky.url_matches(bad, ref), bad
-    assert "delete the post" in delete_bytes(ref, "sha256-x")
+    deleted, note = delete_bytes(ref, "sha256-x")
+    assert not deleted and "delete the post" in note
 
 
 def test_public_url_is_none_when_resolution_fails(monkeypatch):
@@ -357,6 +358,12 @@ def _setup_cli(fake_client, monkeypatch, post=POST, probe=None, post_did=ALICE):
     monkeypatch.setattr(
         "consentvid.media.probe", lambda p: probe if probe is not None else Probe(width=1920, height=1080, duration_ms=5000)
     )
+
+    def sanitise(src, dst):  # the post's bytes are already stripped: a fixed point
+        dst.write_bytes(src.read_bytes())
+        return Probe()
+
+    monkeypatch.setattr("consentvid.media.sanitise", sanitise)
     return run
 
 
@@ -465,7 +472,7 @@ def test_export_leaves_out_deleted_posts(fake_client, tmp_path, monkeypatch):
     (fo,) = json.loads(out.read_text())["distribution"]
     assert fo["cv:storageKind"] == "bsky"
     state["post"] = None
-    r = run("export", str(out), "--repo", "alice.test")
+    r = run("export", str(out), "--repo", "alice.test", "--force")
     assert json.loads(out.read_text())["distribution"] == [] and "deleted" in r.output
 
 

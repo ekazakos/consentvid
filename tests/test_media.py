@@ -19,7 +19,7 @@ def ffmpeg(*args):
 
 
 def has_encoder(name):
-    out = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    out = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, check=False).stdout
     return f" {name} " in out
 
 
@@ -286,7 +286,9 @@ def test_hevc_sei_in_decoder_configuration_is_removed(tmp_path, ext):
     media.sanitise(src, out)
     assert b"x265 (build" not in out.read_bytes()
     assert ffprobe_streams(out)["streams"][0]["codec_name"] == "hevc"
-    dec = subprocess.run(["ffmpeg", "-v", "error", "-i", f"file:{out}", "-f", "null", "-"], capture_output=True, text=True)
+    dec = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", f"file:{out}", "-f", "null", "-"], capture_output=True, text=True, check=False
+    )
     assert dec.returncode == 0 and not dec.stderr.strip()
     # ... and the register path reaches a fixed point (Matroska needs a pass more).
     fixed, _, h = _core._sanitise_to_fixed_point(src, tmp_path / "work")
@@ -314,7 +316,10 @@ def _frames(path):
 
 def _decode_errors(path):
     return subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", f"file:{path}", "-f", "null", "-"], capture_output=True, text=True
+        ["ffmpeg", "-v", "error", "-i", f"file:{path}", "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        check=False,
     ).stderr.strip()
 
 
@@ -411,7 +416,7 @@ def test_mp4_named_ts_is_refused(tmp_path):
            "-x265-params", "log-level=none", src)
     renamed = tmp_path / "h.ts"
     src.rename(renamed)
-    with pytest.raises(ConsentVidError, match="is a mov file but is named .ts"):
+    with pytest.raises(ConsentVidError, match=r"is a mov file but is named \.ts"):
         media.sanitise(renamed, tmp_path / "out.ts")
 
 

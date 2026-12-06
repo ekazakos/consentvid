@@ -10,7 +10,14 @@ import pytest
 from conftest import ALICE, HASH, K1, VIDEO_CID, consent_record, video_record
 from consentvid import _core, api, records, signals
 from consentvid.api import BulkItem, Session, Terms
-from consentvid.errors import AlreadyRegistered, Cancelled, ConsentVidError, RateLimited, UsageError
+from consentvid.errors import (
+    AlreadyRegistered,
+    Cancelled,
+    ConfigError,
+    ConsentVidError,
+    RateLimited,
+    UsageError,
+)
 
 V2, C2 = records.VIDEO_V2_NSID, records.CONSENT_V2_NSID
 
@@ -132,7 +139,7 @@ def test_contribute_writes_video_and_sidecar_consent_in_one_commit(session, fake
 
 def test_contribute_refuses_bad_arguments_before_anything_is_written(session, fake_client, tmp_path, media):
     f = clip(tmp_path)
-    with pytest.raises(UsageError, match="consentvid.Terms"):
+    with pytest.raises(UsageError, match=r"consentvid\.Terms"):
         session.contribute(f, {"purposes": ["training"]}, title="t")
     with pytest.raises(UsageError, match="title is required"):
         session.contribute(f, terms(), title="")
@@ -234,7 +241,7 @@ def test_revoke_only_the_consent(session, fake_client, tmp_path, media):
 
 def test_revoke_with_delete_bytes(session, tmp_path, media, monkeypatch):
     deleted = []
-    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, h: deleted.append(h) or "deleted from R2")
+    monkeypatch.setattr("consentvid.storage.delete_bytes", lambda ref, h: deleted.append(h) or (True, "deleted from R2"))
     c = session.contribute(clip(tmp_path), terms(), title="t", storage="r2")
     out = session.revoke(c.video_uri, delete_bytes=True)
     assert out.bytes_deleted and out.bytes_note == "deleted from R2" and deleted == [c.content_hash]
@@ -477,13 +484,59 @@ def test_login_uses_the_cached_session_or_explicit_credentials(monkeypatch, fake
     s = Session.login()
     assert s.did == ALICE and s.handle == "alice.test" and "alice.test" in repr(s)
 
-    ended = []
-    monkeypatch.setattr(_core, "_end_cached_session", lambda **k: ended.append(1) or False)
-    monkeypatch.setattr(_core, "_session_client", lambda h, p: SimpleNamespace(me=SimpleNamespace(did=h, handle=h)))
+    steps = []
+    monkeypatch.setattr(_core, "_end_replaced_session", lambda old: steps.append(("end", old)))
+
+    def sign_in(h, p):
+        steps.append(("sign in", h))
+        return SimpleNamespace(me=SimpleNamespace(did=h, handle=h))
+
+    monkeypatch.setattr(_core, "_session_client", sign_in)
+    _core.SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _core.SESSION_PATH.write_text("old-session")
     s = Session.login("did:plc:other", "app-pass")
-    assert s.did == "did:plc:other" and ended == [1]
+    # R2C-06e: the new sign-in first; only then is the session it replaces ended.
+    assert s.did == "did:plc:other" and steps == [("sign in", "did:plc:other"), ("end", "old-session")]
     with pytest.raises(UsageError, match="both handle and password"):
         Session.login("alice.test")
+
+
+def test_login_with_wrong_credentials_keeps_the_previous_session(monkeypatch):
+    """R2C-06e: a mistyped password must not log you out."""
+    ended = []
+    monkeypatch.setattr(_core, "_end_replaced_session", ended.append)
+    monkeypatch.setattr(_core, "_end_cached_session", lambda **kw: ended.append("cached"))
+
+    def refused(h, p):
+        raise ConfigError("invalid identifier or password")
+
+    monkeypatch.setattr(_core, "_session_client", refused)
+    _core.SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _core.SESSION_PATH.write_text("old-session")
+    with pytest.raises(ConfigError, match="invalid identifier"):
+        Session.login("alice.test", "typo")
+    assert ended == [] and _core.SESSION_PATH.read_text() == "old-session"
+
+
+def test_a_login_that_fails_after_creating_a_session_restores_the_previous_one(monkeypatch):
+    """The new session is cached as soon as the PDS makes it; if the login
+    then fails (a deactivated account), that session is ended and the
+    previous file comes back."""
+    ended = []
+    monkeypatch.setattr(_core, "_end_replaced_session", lambda old: ended.append(("replaced", old)))
+    monkeypatch.setattr(_core, "_end_cached_session",
+                        lambda **kw: ended.append(("cached", _core.SESSION_PATH.read_text())))
+
+    def half_made(h, p):
+        _core.SESSION_PATH.write_text("new-session")  # what the client's session hook does
+        raise ConfigError("this account is deactivated")
+
+    monkeypatch.setattr(_core, "_session_client", half_made)
+    _core.SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _core.SESSION_PATH.write_text("old-session")
+    with pytest.raises(ConfigError, match="deactivated"):
+        Session.login("alice.test", "pw")
+    assert ended == [("cached", "new-session")] and _core.SESSION_PATH.read_text() == "old-session"
 
 
 def test_package_exports_the_api_lazily():

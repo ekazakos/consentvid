@@ -375,7 +375,7 @@ h2 { font-size: var(--t-h2); line-height: .95; font-weight: 800; font-stretch: v
 }
 .steps p { margin: 0 0 .6em; }
 .steps .aside { font-size: var(--t-caption); color: var(--ink-2); }
-.steps p code, .note code, .two-l p code { white-space: nowrap; }
+.steps p code, .note code { white-space: nowrap; }
 .note { font-size: var(--t-sub); margin: 0; padding-left: 46px; color: var(--ink-2); }
 .art { grid-column: 6 / -1; min-width: 0; padding-left: 32px; display: grid; gap: 28px; align-content: start; }
 .art > figcaption { margin-top: -12px; }
@@ -577,11 +577,27 @@ mark.hl-cid { outline: 1.5px solid var(--cobalt-t); outline-offset: 1px; }
 
 /* ---------- next step, on the clay band again ---------- */
 .next { background: var(--clay); color: var(--on-band-2); margin-top: 88px; padding: 96px 0; }
-.next h2 { color: var(--bone-f); margin-bottom: 28px; font-size: clamp(30px, 3.2vw, 44px); }
+.next h2 { color: var(--bone-f); margin-bottom: 18px; font-size: clamp(30px, 3.2vw, 44px); }
 .next a, .next code { color: var(--bone-f); }
-.two { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); column-gap: 24px; row-gap: 32px; align-items: center; }
-.two-l { grid-column: 1 / span 6; max-width: 62ch; }
-.lab { grid-column: 8 / -1; padding-left: 0; }
+.next-head { max-width: 900px; margin-bottom: 48px; }
+.next-lede { margin: 0; font-size: var(--t-lede); line-height: 1.4; }
+.next-lede a { font-weight: 600; }
+/* the ideas: one bordered card each, numbered like the four ways */
+.ideas { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; align-items: stretch; }
+.idea { border: 1.5px solid var(--bone-f); border-radius: 3px; padding: 28px 28px 32px; min-width: 0; }
+.idea-n { margin: 0 0 14px; font: 800 clamp(28px, 3vw, 40px)/.9 var(--serif); font-stretch: var(--w-display); letter-spacing: -.015em; color: var(--bone-f); }
+.idea h3 { color: var(--bone-f); font-size: var(--t-h3); line-height: 1.05; font-weight: 800; font-stretch: var(--w-head); letter-spacing: -.005em;
+           margin: 0 0 18px; padding-bottom: 18px; border-bottom: 1.5px solid var(--bone-f); }
+.idea > p { margin: 0 0 28px; }
+.idea > p:has(+ .idea-l) { margin-bottom: 14px; }
+.idea p code { white-space: nowrap; }
+.idea-l { list-style: none; margin: 0; padding: 0; }
+.idea-l li { padding: 14px 0; border-top: 1px solid rgba(251, 243, 234, .35); }
+.idea-l li:last-child { padding-bottom: 0; }
+.idea-l b { display: block; margin-bottom: 4px; color: var(--bone-f); font: 600 var(--t-body)/1.3 var(--sans); }
+@media (max-width: 900px) { .ideas { grid-template-columns: minmax(0, 1fr); } }
+.idea > p, .idea-l { max-width: 68ch; }
+@media (max-width: 560px) { .idea { padding: 22px 18px 26px; } }
 .state { display: flex; align-items: center; gap: 12px; margin: 0 0 26px; color: var(--bone-f); }
 .cone { width: 44px; height: 40px; flex: none; }
 /* three frames in the language of the first figure's clips: a clip with someone else in the shot, the
@@ -598,7 +614,7 @@ mark.hl-cid { outline: 1.5px solid var(--cobalt-t); outline-offset: 1px; }
 .lb b { display: block; font: 600 var(--t-sub)/1.25 var(--sans); margin-bottom: 5px; }
 .lb code { white-space: nowrap; }
 @media (max-width: 480px) { .lb-row { grid-template-columns: 132px minmax(0, 1fr); column-gap: 16px; } .lb-row + .lb-row::before { left: 65px; } .lb-row + .lb-row::after { left: 60px; } }
-@media (max-width: 1000px) { .two-l, .lab { grid-column: 1 / -1; } .next { padding: 64px 0; } }
+@media (max-width: 1000px) { .next { padding: 64px 0; } }
 
 /* ---------- footer ---------- */
 .foot { padding: 40px 0 40px; font-size: var(--t-caption); color: var(--ink); }

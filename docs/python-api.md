@@ -1,7 +1,9 @@
 # ConsentVid Python API
 
-`pip install consentvid` (or `pip install -e .` in a checkout) gives you the
-`consentvid` CLI and this API. They are one implementation: every CLI
+`pip install -e .` in a checkout of the repository (with extras:
+`pip install -e ".[r2,ipfs,c2pa]"`) gives you the `consentvid` CLI and this
+API. ConsentVid is not published on PyPI: don't `pip install consentvid`
+from there. They are one implementation: every CLI
 contributor command is a thin layer over `consentvid.api`, so the same rules
 apply whichever you use:
 
@@ -108,6 +110,19 @@ def confirm(plan):                              # optional: called before anythi
 s.revoke(clip.video_uri, confirm=confirm)
 ```
 
+Revocation is per record, so a revoke also withdraws your other video
+records with the same bytes (same `contentHash`, either record version):
+their consents, and with a video URI the records themselves, in the same
+commit. `plan.others` lists those video records. A consent-only revoke
+leaves the video record and its bytes public. `bytes_deleted` on the result
+is True only when the storage service confirmed the deletion (R2, PeerTube,
+an IPFS pin this tool made). For a PDS blob that no ConsentVid record
+references any more, `bytes_deleted` is False and `bytes_deletion_expected`
+is True: your PDS frees the blob on its own, unless another record of yours
+(a Bluesky post of the same file, say) still references it, and this can't
+be confirmed. Self-hosted URLs, Bluesky posts and local files are left to
+you.
+
 ## Look
 
 ```python
@@ -116,6 +131,24 @@ for v in s.list():
 
 r = s.check(clip.video_uri)           # or consentvid.check(uri): no login needed
 r.status, r.reason, r.ok              # the verdict `consentvid resync` gives this clip
+```
+
+`check` applies the project's dispute list, as `resync` does: a clip whose
+content hash, video or consent URI, or contributor DID is on it is
+`"disputed"`, and `r.reason` starts with the reason code
+(`disputed-bystander`, `disputed-rights`, `disputed-minor` or
+`disputed-other`). The list comes from `$CONSENTVID_DISPUTE_LIST`, else
+https://consentvid.org/disputed.json; a fetched list is reused for five
+minutes within one process. If it can't be fetched, the last cached copy is
+used (with a warning); with no cached copy, `check` raises
+`consentvid.disputes.DisputeListError`. To check many clips against one
+copy, load it once and pass it in:
+
+```python
+from consentvid import disputes
+
+dl = disputes.load_dispute_list()                 # or load_dispute_list("https://…" or "list.json")
+r = s.check(uri, dispute_list=dl)                 # dispute_list=False: no list (a warning says so)
 ```
 
 ## Many videos

@@ -422,6 +422,15 @@ export function withdrawBody(did, rkey, { videoExists = true, consentExists = tr
   return { repo: did, writes }
 }
 
+/** applyWrites body withdrawing several contributions (every pair for one
+ * post) in one commit: all or none are withdrawn. */
+export function withdrawAllBody(did, entries) {
+  const writes = entries.flatMap(
+    (e) => withdrawBody(did, e.rkey, { consentExists: Boolean(e.consent), videoExists: e.videoExists !== false }).writes,
+  )
+  return { repo: did, writes }
+}
+
 /** Expiry choice -> RFC 3339 datetime (or undefined for none). */
 export function expiryFrom(choice, now = new Date()) {
   const years = { '1y': 1, '2y': 2, '5y': 5 }[choice]

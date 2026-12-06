@@ -75,9 +75,13 @@ when it was first indexed, so it can't push everyone else past --limit.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import json
+import logging
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -86,12 +90,16 @@ from urllib.parse import urlsplit
 
 import websockets
 
+from consentvid.errors import ConsentVidError
 from consentvid.paths import secure_dir
 from consentvid.records import (
     CONSENT_NSIDS,
     RECORD_NSIDS,
     VIDEO_FOR_CONSENT,
+    cbor_to_json,
+    decode_tid,
     format_dt,
+    is_record_cid,
     is_tid,
     normalize_dt,
     now_iso,
@@ -102,6 +110,8 @@ from consentvid.signals import AI_PREF_NSID, PROFILE_NSID, _scope, is_bot_profil
 from consentvid.validate import validate_in_repo
 from consentvid.versions import consent_view, video_view
 from consentvid.vocab import SENSITIVE_SELF_LABELS
+
+_log = logging.getLogger(__name__)
 
 DEFAULT_JETSTREAMS = (
     "wss://jetstream.us-east.bsky.network/xrpc/network.bsky.jetstream.subscribeEvents",
@@ -115,6 +125,12 @@ JETSTREAM_URL = JETSTREAM_URLS[0]  # the instance tried first
 FAILOVER_AFTER = 2
 # Fail closed: hide consents of accounts whose signals were never checked.
 REQUIRE_SIGNAL_CHECK = True
+# Jetstream events are unsigned (anyone between the relay and us could
+# forge them), so a live create, update or reactivation is only a hint: it
+# hides what it touches and queues a re-read of the repo, and only that
+# re-read makes anything usable. Deletions and other restrictive events
+# apply at once.
+REQUIRE_VERIFIED_READ = True
 SIGNAL_COLLECTIONS = (AI_PREF_NSID, PROFILE_NSID)
 _V2_PREFIX = "network.bsky.jetstream.subscribeEvents#"
 CURSOR_KEY = "jetstream_cursor"  # unix microseconds (witnessedAt / v1 time_us)
@@ -169,9 +185,17 @@ CREATE TABLE IF NOT EXISTS consent_tombstones (
 CREATE TABLE IF NOT EXISTS pending_backfill (
   did TEXT PRIMARY KEY, reason TEXT, since TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS withdrawn_bytes (
+  uri TEXT PRIMARY KEY, content_hash TEXT NOT NULL, withdrawn_at TEXT NOT NULL
+);
+-- The project's dispute list (consentvid.disputes), as last applied:
+-- key = 'hash:<sha256 hex>', 'uri:<at-uri>' or 'did:<did>'.
+CREATE TABLE IF NOT EXISTS disputed (key TEXT PRIMARY KEY, reason TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS consents_video_uri ON consents(video_uri);
 CREATE INDEX IF NOT EXISTS consents_did ON consents(did);
 CREATE INDEX IF NOT EXISTS videos_did ON videos(did);
+CREATE INDEX IF NOT EXISTS videos_content_hash ON videos(content_hash);
+CREATE INDEX IF NOT EXISTS withdrawn_bytes_hash ON withdrawn_bytes(content_hash);
 """
 
 # Columns added after the first release; _migrate adds any that are missing.
@@ -187,6 +211,9 @@ _LATER_COLUMNS = {
         ("first_seen_at", "TEXT"),  # first time this URI was indexed
         ("sort_at", "TEXT"),  # min(createdAt, first_seen_at): see _sort_at
         ("self_labels", "TEXT"),  # JSON list of the contributor's self-label values
+        # Set when the row came from a live (unsigned) Jetstream event: not
+        # usable until a re-read of the repo stores it again (V-04).
+        ("unverified_since", "TEXT"),
     ],
     "consents": [
         ("compensation", "TEXT"),
@@ -203,6 +230,7 @@ _LATER_COLUMNS = {
         ("invalid_at", "TEXT"),
         ("first_seen_at", "TEXT"),
         ("sort_at", "TEXT"),
+        ("unverified_since", "TEXT"),  # as for videos
     ],
     "accounts": [
         # Set by a #sync event: the repo is hidden until a backfill that
@@ -219,6 +247,12 @@ _LATER_COLUMNS = {
         # Last restrictive flag from a live (unverified) event: a verified
         # read that started before it must not clear it.
         ("flagged_at", "TEXT"),
+        # Newest commit rev applied from the live stream: older commit
+        # events (a replay) are not applied, but queue a verified re-read.
+        # Only revs no further ahead of the local clock than
+        # MAX_EVENT_REV_SKEW_US are stored, and a verified backfill resets
+        # it (and sync_rev) to the rev it read (R2V-02).
+        ("last_rev", "TEXT"),
     ],
     "pending_backfill": [
         # The indexer re-reads pending repos itself (R3-02): failed attempts
@@ -235,10 +269,39 @@ SORT_SKEW = timedelta(minutes=2)
 # How long a statement waits for another connection's write lock. The default
 # (5 s) made a busy database look like a bad event (R2-05).
 BUSY_TIMEOUT_S = 60.0
+# How long the one-time VACUUM of an index from before auto_vacuum waits for
+# other connections; if they are busy it is tried again on the next connect.
+VACUUM_BUSY_TIMEOUT_S = 1.0
+# How long the identifying traces of a withdrawal are kept: tombstones (URI,
+# DID, time), revoked consent rows (URI, DID, video URI, time, reason) and
+# the URI that withdrew each content hash. They guard against replayed or
+# late events (Jetstream keeps days, not months) and feed `revocations`.
+# After this, only the content hash and the date stay, as a suppression
+# list (the minimum that keeps copies of withdrawn bytes hidden, the
+# withdrawal's own purpose); the rest is deleted. None: keep everything.
+TOMBSTONE_RETENTION: timedelta | None = timedelta(days=90)
+# How often a long-running index prunes (it also prunes on every connect).
+PRUNE_EVERY_S = 3600.0
+# How often a long-running index re-reads the dispute list (at most hourly).
+DISPUTES_EVERY_S = PRUNE_EVERY_S
+DISPUTES_UPDATED_KEY = "dispute_list_updated"  # the applied list's own 'updated'
+DISPUTES_FETCHED_KEY = "dispute_list_fetched_at"  # when that copy was read
+DISPUTES_PROBLEM_KEY = "dispute_list_problem"  # why the last refresh failed ('' if it didn't)
 
 
 def db_path() -> Path:
     return Path(os.environ.get("CONSENTVID_HOME", Path.home() / ".consentvid")) / "appview.db"
+
+
+def _private_files(p: Path) -> None:
+    """Make the database and its -wal/-shm files owner-only (0600), the
+    database from its creation: SQLite creates -wal/-shm with the
+    database file's mode."""
+    if not p.exists():
+        os.close(os.open(p, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600))
+    for f in (p, p.with_name(p.name + "-wal"), p.with_name(p.name + "-shm")):
+        with contextlib.suppress(FileNotFoundError):
+            os.chmod(f, 0o600)
 
 
 def connect(path: Path | None = None, *, timeout: float = BUSY_TIMEOUT_S) -> sqlite3.Connection:
@@ -247,13 +310,116 @@ def connect(path: Path | None = None, *, timeout: float = BUSY_TIMEOUT_S) -> sql
         secure_dir(p.parent)  # CONSENTVID_HOME also holds the session and keys
     else:
         p.parent.mkdir(parents=True, exist_ok=True)
+    _private_files(p)
     conn = sqlite3.connect(str(p), timeout=timeout)
     conn.row_factory = sqlite3.Row
     conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+    # Withdrawn statements are overwritten, not just unlinked: deleted and
+    # scrubbed content is zeroed in the file (P-05). Per connection.
+    conn.execute("PRAGMA secure_delete = ON")
+    if conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0:
+        # Free pages go back to the file system. Effective at once on a new
+        # database; an existing one needs a VACUUM, which also rewrites
+        # what earlier deletes left in free pages.
+        conn.execute("PRAGMA auto_vacuum = FULL")
+        if conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is not None:
+            _vacuum_once(conn, timeout)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     _migrate(conn)
+    prune_withdrawals(conn, wait=False)
+    _private_files(p)  # the -wal and -shm files exist now
     return conn
+
+
+def _vacuum_once(conn, timeout: float) -> None:
+    conn.execute(f"PRAGMA busy_timeout = {int(VACUUM_BUSY_TIMEOUT_S * 1000)}")
+    try:
+        conn.execute("VACUUM")
+    except sqlite3.OperationalError:
+        pass  # other connections are busy: auto_vacuum stays off until a later connect manages it
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+
+
+def checkpoint(conn) -> None:
+    """Copy the write-ahead log into the database and truncate it, so the
+    pre-delete images of withdrawn records don't linger in appview.db-wal
+    (P-05). Call after a commit that deleted or scrubbed something. Never
+    waits or raises: while another connection reads, the checkpoint does
+    what it can (the frames are copied, the log is reused from the start)
+    and the next one truncates."""
+    if conn.in_transaction:
+        return
+    timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute("PRAGMA busy_timeout = 0")
+    try:
+        with contextlib.suppress(sqlite3.Error):
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {int(timeout)}")
+
+
+def prune_withdrawals(conn, now: datetime | None = None, *, wait: bool = True) -> int:
+    """Apply TOMBSTONE_RETENTION: delete tombstones and revoked consent rows
+    older than it, and reduce older withdrawn_bytes rows to the content hash
+    and the earliest withdrawal date (their URI, which names the account,
+    becomes ``hash:<content hash>``). Returns the number of rows changed;
+    commits and checkpoints if any. Writes nothing (takes no write lock)
+    when nothing is due; with ``wait=False`` it gives up at once, changing
+    nothing, if another connection holds the write lock (the next prune
+    does it)."""
+    if TOMBSTONE_RETENTION is None or conn.in_transaction:
+        return 0
+    cutoff = format_dt((now or datetime.now(UTC)) - TOMBSTONE_RETENTION)
+    due = conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM consent_tombstones WHERE deleted_at < ?1) "
+        "OR EXISTS (SELECT 1 FROM video_tombstones WHERE deleted_at < ?1) "
+        "OR EXISTS (SELECT 1 FROM consents WHERE revoked_at IS NOT NULL AND revoked_at < ?1) "
+        "OR EXISTS (SELECT 1 FROM withdrawn_bytes WHERE withdrawn_at < ?1 AND uri NOT LIKE 'hash:%')",
+        (cutoff,),
+    ).fetchone()[0]
+    if not due:
+        return 0
+    if wait:
+        return _prune(conn, cutoff)
+    timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute("PRAGMA busy_timeout = 0")
+    try:
+        return _prune(conn, cutoff)
+    except sqlite3.OperationalError:  # locked or busy: leave it to the next prune
+        conn.rollback()
+        return 0
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {int(timeout)}")
+
+
+def _prune(conn, cutoff: str) -> int:
+    changed = 0
+    for table in ("consent_tombstones", "video_tombstones"):
+        changed += conn.execute(f"DELETE FROM {table} WHERE deleted_at < ?", (cutoff,)).rowcount
+    changed += conn.execute(
+        "DELETE FROM consents WHERE revoked_at IS NOT NULL AND revoked_at < ?", (cutoff,)
+    ).rowcount
+    old = conn.execute(
+        "SELECT content_hash, MIN(withdrawn_at) AS at FROM withdrawn_bytes "
+        "WHERE withdrawn_at < ? AND uri NOT LIKE 'hash:%' GROUP BY content_hash",
+        (cutoff,),
+    ).fetchall()
+    for row in old:
+        changed += conn.execute(
+            "DELETE FROM withdrawn_bytes WHERE content_hash = ? AND withdrawn_at < ? AND uri NOT LIKE 'hash:%'",
+            (row["content_hash"], cutoff),
+        ).rowcount
+        conn.execute(
+            "INSERT INTO withdrawn_bytes (uri, content_hash, withdrawn_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(uri) DO UPDATE SET withdrawn_at = MIN(withdrawn_at, excluded.withdrawn_at)",
+            ("hash:" + row["content_hash"], row["content_hash"], row["at"]),
+        )
+    if changed:
+        conn.commit()
+        checkpoint(conn)
+    return changed
 
 
 def _migrate(conn) -> None:
@@ -283,17 +449,22 @@ def _migrate(conn) -> None:
             if norm and norm != row["v"]:
                 conn.execute(f"UPDATE {table} SET {col} = ? WHERE uri = ?", (norm, row["uri"]))
     # Rows from before first_seen_at existed: indexed_at is the best guess.
-    for table in ("consents", "videos"):
+    # (Revoked consents are scrubbed: their times are gone on purpose.)
+    for table, live in (("consents", "revoked_at IS NULL"), ("videos", "1")):
         for row in conn.execute(
-            f"SELECT uri, created_at, indexed_at FROM {table} WHERE first_seen_at IS NULL"
+            f"SELECT uri, created_at, indexed_at FROM {table} WHERE first_seen_at IS NULL AND {live}"
         ).fetchall():
             conn.execute(
                 f"UPDATE {table} SET first_seen_at = ?, sort_at = ? WHERE uri = ?",
                 (row["indexed_at"], _sort_at(row["created_at"], row["indexed_at"]), row["uri"]),
             )
     conn.execute("CREATE INDEX IF NOT EXISTS consents_sort_at ON consents(sort_at)")
-    # Revoked rows from before scrubbing existed: drop their contents.
-    conn.execute(f"UPDATE consents SET {_SCRUB} WHERE revoked_at IS NOT NULL AND record IS NOT NULL")
+    # Revoked rows scrubbed by an older version (or not at all): drop what
+    # they still hold.
+    conn.execute(
+        f"UPDATE consents SET {_SCRUB} WHERE revoked_at IS NOT NULL AND "
+        "(record IS NOT NULL OR sort_at IS NOT NULL OR first_seen_at IS NOT NULL OR indexed_at != '')"
+    )
     conn.commit()
 
 
@@ -318,28 +489,40 @@ def _first_seen(conn, table: str, uri: str, now: str) -> str:
     return row["first_seen_at"] if row is not None and row["first_seen_at"] else now
 
 
-def upsert_video(conn, uri, did, rkey, cid, v: dict, raw: dict | None = None) -> None:
+def _record_exists_again(conn, table: str, uri: str) -> None:
+    """A read of the repo found the record at ``uri``: an earlier delete of
+    it (its tombstone, its withdrawal of the bytes) no longer applies."""
+    conn.execute(f"DELETE FROM {table} WHERE uri = ?", (uri,))
+    conn.execute("DELETE FROM withdrawn_bytes WHERE uri = ?", (uri,))
+
+
+def upsert_video(
+    conn, uri, did, rkey, cid, v: dict, raw: dict | None = None, *, unverified: str | None = None
+) -> None:
     """Store a valid video. ``v`` is its internal view (versions.py);
-    ``raw`` the record as published (default: ``v``, i.e. a V1 record)."""
+    ``raw`` the record as published (default: ``v``, i.e. a V1 record).
+    ``unverified``: when a live (unsigned) event said so; the row is not
+    usable until a re-read stores it without this."""
     raw = v if raw is None else raw
     now = now_iso()
     first_seen = _first_seen(conn, "videos", uri, now)
     created = normalize_dt(v.get("createdAt"))
-    # The record exists again: a tombstone from an earlier delete is stale.
-    conn.execute("DELETE FROM video_tombstones WHERE uri = ?", (uri,))
+    if unverified is None:
+        _record_exists_again(conn, "video_tombstones", uri)
     conn.execute(
         """
         INSERT INTO videos (uri, did, rkey, cid, title, description, content_hash, duration_ms,
                             width, height, language, tags, storage_ref, mime_type, created_at,
-                            indexed_at, record, first_seen_at, sort_at, self_labels)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            indexed_at, record, first_seen_at, sort_at, self_labels, unverified_since)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(uri) DO UPDATE SET
           cid=excluded.cid, title=excluded.title, description=excluded.description,
           content_hash=excluded.content_hash, duration_ms=excluded.duration_ms,
           width=excluded.width, height=excluded.height, language=excluded.language,
           tags=excluded.tags, storage_ref=excluded.storage_ref, mime_type=excluded.mime_type,
           created_at=excluded.created_at, indexed_at=excluded.indexed_at, record=excluded.record,
-          first_seen_at=excluded.first_seen_at, sort_at=excluded.sort_at, self_labels=excluded.self_labels
+          first_seen_at=excluded.first_seen_at, sort_at=excluded.sort_at, self_labels=excluded.self_labels,
+          unverified_since=excluded.unverified_since
         """,
         (
             uri,
@@ -362,22 +545,27 @@ def upsert_video(conn, uri, did, rkey, cid, v: dict, raw: dict | None = None) ->
             first_seen,
             _sort_at(created, first_seen),
             json.dumps(v.get("labels") or []),
+            unverified,
         ),
     )
 
 
-def upsert_consent(conn, uri, did, rkey, cid, c: dict, *, valid: bool = True, raw: dict | None = None) -> None:
+def upsert_consent(
+    conn, uri, did, rkey, cid, c: dict, *, valid: bool = True, raw: dict | None = None,
+    unverified: str | None = None,
+) -> None:
     """Store a consent. ``c`` is its internal view (versions.py), ``raw``
     the record as published (default: ``c``, i.e. a V1 record).
     ``valid=False`` stores a record that fails validation with no terms at
-    all, so it can never be returned as usable."""
+    all, so it can never be returned as usable. ``unverified``: as for
+    upsert_video."""
     raw = c if raw is None else raw
     now = now_iso()
     first_seen = _first_seen(conn, "consents", uri, now)
     created = normalize_dt(c.get("createdAt"))
     sort_at = _sort_at(created, first_seen)
-    # The record exists again: a tombstone from an earlier delete is stale.
-    conn.execute("DELETE FROM consent_tombstones WHERE uri = ?", (uri,))
+    if unverified is None:
+        _record_exists_again(conn, "consent_tombstones", uri)
     if not valid:
         conn.execute(
             """
@@ -403,8 +591,9 @@ def upsert_consent(conn, uri, did, rkey, cid, c: dict, *, valid: bool = True, ra
         INSERT INTO consents (uri, did, rkey, cid, video_uri, video_cid, purposes, model_classes,
                               modalities, expires_at, compensation, revocable, authorship_attested,
                               rights_basis, capture_provenance, created_at, indexed_at, record,
-                              revoked_at, revoke_reason, valid, invalid_at, first_seen_at, sort_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1, NULL, ?, ?)
+                              revoked_at, revoke_reason, valid, invalid_at, first_seen_at, sort_at,
+                              unverified_since)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1, NULL, ?, ?, ?)
         ON CONFLICT(uri) DO UPDATE SET
           cid=excluded.cid, video_uri=excluded.video_uri, video_cid=excluded.video_cid,
           purposes=excluded.purposes, model_classes=excluded.model_classes,
@@ -414,7 +603,8 @@ def upsert_consent(conn, uri, did, rkey, cid, c: dict, *, valid: bool = True, ra
           capture_provenance=excluded.capture_provenance, created_at=excluded.created_at,
           indexed_at=excluded.indexed_at, record=excluded.record,
           revoked_at=NULL, revoke_reason=NULL, valid=1, invalid_at=NULL,
-          first_seen_at=excluded.first_seen_at, sort_at=excluded.sort_at
+          first_seen_at=excluded.first_seen_at, sort_at=excluded.sort_at,
+          unverified_since=excluded.unverified_since
         """,
         (
             uri,
@@ -437,17 +627,20 @@ def upsert_consent(conn, uri, did, rkey, cid, c: dict, *, valid: bool = True, ra
             json.dumps(raw),
             first_seen,
             sort_at,
+            unverified,
         ),
     )
 
 
 # Everything a revoked row no longer needs (the revocation feed keeps uri,
 # did, video_uri, revoked_at and the reason). A withdrawn consent is a
-# statement about people; the index should not keep it.
+# statement about people; the index should not keep it, nor when it was
+# made or first seen (indexed_at is NOT NULL: '' for a scrubbed row).
 _SCRUB = (
     "record = NULL, purposes = '[]', model_classes = '[]', modalities = '[]', video_cid = NULL, "
     "expires_at = NULL, compensation = NULL, revocable = NULL, authorship_attested = NULL, "
-    "rights_basis = NULL, capture_provenance = NULL, created_at = NULL"
+    "rights_basis = NULL, capture_provenance = NULL, created_at = NULL, "
+    "sort_at = NULL, first_seen_at = NULL, indexed_at = ''"
 )
 
 
@@ -475,7 +668,35 @@ def tombstone_consent(conn, uri: str, did: str | None = None, now: str | None = 
     )
 
 
+def withdraw_bytes(conn, uri: str, video_uri: str | None, now: str | None = None) -> None:
+    """Remember that the record at ``uri`` (a consent, or the video itself)
+    withdrew the bytes of the video at ``video_uri``: no other registration
+    of the same bytes is returned by query_consents (V-01). A no-op if the
+    video was never indexed (its hash is unknown)."""
+    conn.execute(
+        "INSERT INTO withdrawn_bytes (uri, content_hash, withdrawn_at) "
+        "SELECT ?, content_hash, ? FROM videos WHERE uri = ? AND content_hash IS NOT NULL "
+        "ON CONFLICT(uri) DO UPDATE SET content_hash = excluded.content_hash",
+        (uri, now or now_iso(), video_uri),
+    )
+
+
+def _video_of_consent(conn, uri: str) -> str | None:
+    """The video a consent binds: from its row, else by the sidecar rule
+    (same record key, the video collection of the same version)."""
+    row = conn.execute("SELECT video_uri FROM consents WHERE uri = ?", (uri,)).fetchone()
+    if row is not None:
+        return row["video_uri"]
+    try:
+        at = parse_at_uri(uri)
+    except ValueError:
+        return None
+    video = VIDEO_FOR_CONSENT.get(at.collection)
+    return f"at://{at.did}/{video}/{at.rkey}" if video else None
+
+
 def delete_consent(conn, uri: str, reason: str = "consent deleted") -> None:
+    withdraw_bytes(conn, uri, _video_of_consent(conn, uri))
     tombstone_consent(conn, uri)
     revoke_consent(conn, uri, reason)
 
@@ -490,8 +711,12 @@ def _tombstone_videos(conn, where: str, args: tuple, now: str) -> None:
     )
 
 
-def delete_video(conn, uri: str, reason: str = "video deleted") -> None:
+def delete_video(conn, uri: str, reason: str = "video deleted", *, withdrawn: bool = True) -> None:
+    """Remove the video at ``uri`` and revoke its consents. ``withdrawn``
+    (a delete, not an invalid rewrite) also withdraws its bytes."""
     now = now_iso()
+    if withdrawn:
+        withdraw_bytes(conn, uri, uri, now)
     try:
         did = parse_at_uri(uri).did
     except ValueError:
@@ -513,7 +738,14 @@ def delete_video(conn, uri: str, reason: str = "video deleted") -> None:
 
 
 def _purge_repo(conn, did: str, reason: str, now: str) -> None:
-    """Revoke (and tombstone) every consent of ``did`` and remove its videos."""
+    """Revoke (and tombstone) every consent of ``did`` and remove its videos
+    (withdrawing their bytes)."""
+    conn.execute(
+        "INSERT INTO withdrawn_bytes (uri, content_hash, withdrawn_at) "
+        "SELECT uri, content_hash, ? FROM videos WHERE did = ? AND content_hash IS NOT NULL "
+        "ON CONFLICT(uri) DO UPDATE SET content_hash = excluded.content_hash",
+        (now, did),
+    )
     conn.execute(
         "INSERT INTO consent_tombstones (uri, did, deleted_at) SELECT uri, did, ? FROM consents WHERE did = ? "
         "ON CONFLICT(uri) DO UPDATE SET deleted_at = excluded.deleted_at",
@@ -573,19 +805,22 @@ def resync_repo(conn, did: str, rev: str | None = None) -> bool:
     the repo (desync_since) and queue a backfill. Only a backfill that starts
     after this unhides it, and records it no longer finds are then revoked
     like any delete. Returns False (and changes nothing) for a replayed #sync
-    whose rev is not newer than the last one applied."""
+    whose rev is not newer than the last one applied. The event is unsigned:
+    a rev too far in the future (trusted_rev) still hides the repo but is
+    never stored, so it can't make later genuine #sync events look replayed
+    (R2V-02)."""
     row = conn.execute("SELECT sync_rev FROM accounts WHERE did = ?", (did,)).fetchone()
-    old = row["sync_rev"] if row is not None else None
-    if is_tid(rev) and is_tid(old) and rev <= old:
+    old = trusted_rev(row["sync_rev"]) if row is not None else None
+    new = trusted_rev(rev)
+    if new is not None and old is not None and new <= old:
         return False
     now = now_iso()
     conn.execute(
         # A new row says nothing about the account's status: updated_at ''
         # lets the next backfill set it.
         "INSERT INTO accounts (did, active, status, updated_at, desync_since, sync_rev) VALUES (?, 1, NULL, '', ?, ?) "
-        "ON CONFLICT(did) DO UPDATE SET desync_since = excluded.desync_since, "
-        "sync_rev = COALESCE(excluded.sync_rev, accounts.sync_rev)",
-        (did, now, rev if is_tid(rev) else None),
+        "ON CONFLICT(did) DO UPDATE SET desync_since = excluded.desync_since, sync_rev = excluded.sync_rev",
+        (did, now, new or old),
     )
     queue_backfill(conn, did, "commit chain broken (#sync)")
     return True
@@ -593,27 +828,68 @@ def resync_repo(conn, did: str, rev: str | None = None) -> bool:
 
 def clear_desync(conn, did: str, started: str) -> None:
     """A backfill that started at ``started`` re-read the repo: a #sync seen
-    before then no longer hides it."""
+    before then no longer hides it, and the newest commit rev its verified
+    reads came from (read_verified) becomes the repo's last_rev and sync_rev
+    (apply_verified_rev)."""
     conn.execute(
         "UPDATE accounts SET desync_since = NULL WHERE did = ? AND desync_since IS NOT NULL AND desync_since < ?",
         (did, started),
     )
+    apply_verified_rev(conn, did, started)
 
 
-def ingest(conn, collection: str, uri: str, did: str, rkey: str, cid: str, value: dict) -> list[str]:
-    """Validate and store one record. Returns validation errors (empty = stored
-    as usable). An invalid record never leaves older terms usable: a consent
+# Newest commit rev each repo's verified reads came from (read_verified),
+# and when the newest of those reads was made, until a backfill's
+# clear_desync applies it. read_verified runs before the backfill takes the
+# database's write lock, so it has no connection.
+_verified_revs: dict[str, tuple[str, str]] = {}
+_verified_revs_lock = threading.Lock()
+
+
+def _note_verified_rev(did: str, rev) -> None:
+    if trusted_rev(rev) is None:
+        return
+    now = now_iso()
+    with _verified_revs_lock:
+        old = _verified_revs.get(did)
+        _verified_revs[did] = (max(rev, old[0]) if old else rev, now)
+
+
+def apply_verified_rev(conn, did: str, since: str | None = None) -> str | None:
+    """Reset ``did``'s last_rev and sync_rev to the commit rev its verified
+    reads came from (the signed state now indexed), whatever unsigned
+    events stored before: a forged far-ahead rev can't outlive a verified
+    re-read (R2V-02). ``since``: only reads made at or after it count (the
+    backfill's start). Returns the rev applied, or None."""
+    with _verified_revs_lock:
+        hit = _verified_revs.pop(did, None)
+    if hit is None or (since is not None and hit[1] < since):
+        return None
+    conn.execute("UPDATE accounts SET last_rev = ?, sync_rev = ? WHERE did = ?", (hit[0], hit[0], did))
+    return hit[0]
+
+
+def ingest(
+    conn, collection: str, uri: str, did: str, rkey: str, cid: str, value: dict, *, hint: bool = False
+) -> list[str]:
+    """Validate and store one record. Returns validation errors (empty =
+    stored). ``hint``: the record comes from a live, unsigned event; it is
+    stored but not usable (unverified_since) and the repo is queued for a
+    re-read. An invalid record never leaves older terms usable: a consent
     for a video in the same repo is stored as an invalid row, any other
     invalid consent revokes the row it replaces, and an invalid video is
     removed together with its consents."""
     errors = validate_in_repo(collection, value, did, rkey=rkey)
     consent = collection in CONSENT_NSIDS
     if not errors:
+        unverified = now_iso() if hint else None
         if consent:
-            upsert_consent(conn, uri, did, rkey, cid, consent_view(collection, value), raw=value)
+            upsert_consent(conn, uri, did, rkey, cid, consent_view(collection, value), raw=value, unverified=unverified)
             _queue_signal_check(conn, did)
         else:
-            upsert_video(conn, uri, did, rkey, cid, video_view(collection, value, did), raw=value)
+            upsert_video(conn, uri, did, rkey, cid, video_view(collection, value, did), raw=value, unverified=unverified)
+        if hint:
+            queue_backfill(conn, did, "live update: re-read to verify")
         return []
     view = consent_view(collection, value) if consent and isinstance(value, dict) else {}
     if consent and _same_repo_video(view, did, collection):
@@ -638,9 +914,9 @@ def _queue_signal_check(conn, did: str) -> None:
     if not REQUIRE_SIGNAL_CHECK:
         return
     row = conn.execute("SELECT signals_at FROM accounts WHERE did = ?", (did,)).fetchone()
-    if row is None or row["signals_at"] is None:
-        if conn.execute("SELECT 1 FROM pending_backfill WHERE did = ?", (did,)).fetchone() is None:
-            queue_backfill(conn, did, "account signals not checked yet")
+    unchecked = row is None or row["signals_at"] is None
+    if unchecked and conn.execute("SELECT 1 FROM pending_backfill WHERE did = ?", (did,)).fetchone() is None:
+        queue_backfill(conn, did, "account signals not checked yet")
 
 
 def set_account_signals(conn, did: str, bot: bool, training_denied: bool, checked_at: str | None = None) -> None:
@@ -706,11 +982,27 @@ def invalidate(conn, collection: str, uri: str) -> None:
     if collection in CONSENT_NSIDS:
         revoke_consent(conn, uri, "rewritten as an invalid record")
     else:
-        delete_video(conn, uri, "video rewritten as an invalid record")
+        delete_video(conn, uri, "video rewritten as an invalid record", withdrawn=False)
 
 
 def _now_us() -> int:
     return time.time_ns() // 1000
+
+
+# How far ahead of the local clock an unsigned event's rev may be and still
+# be stored (as last_rev / sync_rev); verify.MAX_REV_SKEW_US for commits.
+MAX_EVENT_REV_SKEW_US = 5 * 60 * 1_000_000
+
+
+def trusted_rev(rev) -> str | None:
+    """``rev`` if it is a TID no more than MAX_EVENT_REV_SKEW_US ahead of the
+    local clock, else None. A rev is a timestamp: one far in the future would
+    sort after every genuine commit, so an unsigned event carrying it must
+    not become the repo's last_rev or sync_rev (R2V-02); a stored one from
+    before this check is ignored the same way."""
+    if not is_tid(rev):
+        return None
+    return rev if (decode_tid(rev) >> 10) <= _now_us() + MAX_EVENT_REV_SKEW_US else None
 
 
 def plausible_time_us(time_us) -> bool:
@@ -913,8 +1205,13 @@ def handle_event(conn, event: dict) -> tuple[str, str] | None:
         set_account_status(conn, did, active, status)
         if active and was is not None and (not was["active"] or was["desync_since"] is not None):
             # Records may have changed while we ignored the account (or
-            # while the relay was not forwarding its events).
+            # while the relay was not forwarding its events). The event is
+            # unsigned: the repo stays hidden until that re-read.
+            if REQUIRE_VERIFIED_READ:
+                conn.execute("UPDATE accounts SET desync_since = ? WHERE did = ?", (now_iso(), did))
             queue_backfill(conn, did, "account reactivated" if not was["active"] else "relay caught up")
+            if REQUIRE_VERIFIED_READ:
+                return ("account", f"{did} active={acct.get('active')}; hidden until the indexer re-reads the repo")
         return ("account", f"{did} active={acct.get('active')} status={status}")
     if kind == "sync" and isinstance(did, str) and did:
         if not known_did(conn, did):
@@ -935,8 +1232,78 @@ def handle_event(conn, event: dict) -> tuple[str, str] | None:
     collection, rkey, op = commit.get("collection"), commit.get("rkey"), commit.get("operation")
     if not (did and rkey and op) or not (isinstance(did, str) and isinstance(rkey, str)):
         return None
+    rev = event.get("rev") or commit.get("rev")
+    if is_tid(rev) and _older_than_applied(conn, did, rev):
+        # The sync spec: ignore commits older than the newest one processed
+        # for the repo. Not "or equal": Jetstream splits one commit (a video
+        # and its consent are written together) into events sharing its rev.
+        # The newest rev came from unsigned events too, so instead of
+        # dropping the event silently the repo is re-read with proofs, and
+        # a delete hides its record meanwhile (R2V-02).
+        _older_event(conn, did, collection, rkey, op)
+        return None
     if collection in SIGNAL_COLLECTIONS:
-        return handle_signal_event(conn, collection, did, rkey, op, commit.get("record"))
+        result = handle_signal_event(conn, collection, did, rkey, op, commit.get("record"))
+    else:
+        result = _handle_record_event(conn, collection, did, rkey, op, commit)
+    if result is not None and is_tid(rev):
+        _note_rev(conn, did, rev)
+    return result
+
+
+def _older_than_applied(conn, did: str, rev: str) -> bool:
+    row = conn.execute("SELECT last_rev FROM accounts WHERE did = ?", (did,)).fetchone()
+    last = trusted_rev(row["last_rev"]) if row is not None else None
+    return last is not None and rev < last
+
+
+def _older_event(conn, did: str, collection, rkey, op) -> None:
+    """An event older than the repo's last_rev: not applied. With verified
+    re-reads on, the repo is queued for one (it settles what the event
+    claimed, with proofs), and a delete hides the record until then without
+    writing a revocation: a forged newer rev can then never keep a genuine
+    delete from taking effect."""
+    if not REQUIRE_VERIFIED_READ:
+        return
+    if op == "delete" and collection in RECORD_NSIDS and isinstance(rkey, str):
+        uri = f"at://{did}/{collection}/{rkey}"
+        table = "consents" if collection in CONSENT_NSIDS else "videos"
+        conn.execute(
+            f"UPDATE {table} SET unverified_since = COALESCE(unverified_since, ?) WHERE uri = ?", (now_iso(), uri)
+        )
+    queue_backfill(conn, did, "event older than the last applied revision: re-read to verify")
+
+
+def _note_rev(conn, did: str, rev: str) -> None:
+    """Store ``rev`` as the repo's last_rev if it is newer and trusted_rev
+    accepts it (a stored rev trusted_rev refuses is replaced)."""
+    if trusted_rev(rev) is None:
+        return
+    row = conn.execute("SELECT last_rev FROM accounts WHERE did = ?", (did,)).fetchone()
+    last = trusted_rev(row["last_rev"]) if row is not None else None
+    if last is not None and rev <= last:
+        return
+    conn.execute(
+        # A new row says nothing about the account's status (updated_at '').
+        "INSERT INTO accounts (did, active, status, updated_at, last_rev) VALUES (?, 1, NULL, '', ?) "
+        "ON CONFLICT(did) DO UPDATE SET last_rev = excluded.last_rev",
+        (did, rev),
+    )
+
+
+def _withdrawn(conn, collection: str, uri: str) -> bool:
+    """Was the record at ``uri`` deleted (a tombstone) or, for a consent,
+    revoked or rewritten as an invalid record?"""
+    if collection in CONSENT_NSIDS:
+        sql = (
+            "SELECT 1 FROM consent_tombstones WHERE uri = ? UNION ALL "
+            "SELECT 1 FROM consents WHERE uri = ? AND (revoked_at IS NOT NULL OR valid = 0) LIMIT 1"
+        )
+        return conn.execute(sql, (uri, uri)).fetchone() is not None
+    return conn.execute("SELECT 1 FROM video_tombstones WHERE uri = ?", (uri,)).fetchone() is not None
+
+
+def _handle_record_event(conn, collection: str, did: str, rkey: str, op: str, commit: dict):
     if collection not in RECORD_NSIDS:
         return None
     try:
@@ -945,12 +1312,21 @@ def handle_event(conn, event: dict) -> tuple[str, str] | None:
         return None
     uri = f"at://{did}/{collection}/{rkey}"
     if op in ("create", "update"):
-        cid = commit.get("cid", "")
+        cid = commit.get("cid")
+        if not is_record_cid(cid):
+            return ("invalid", f"{uri}: the event's cid is not a record CID")
+        hint = REQUIRE_VERIFIED_READ
+        if hint and _withdrawn(conn, collection, uri):
+            # An unsigned event never undoes a withdrawal (nor removes it
+            # from the revocation feed): only the re-read can, by finding
+            # the record in the repo.
+            queue_backfill(conn, did, "live update of a withdrawn record: re-read to verify")
+            return (op, f"{uri}: after a withdrawal; ignored until the indexer re-reads the repo")
         # ingest never leaves the old terms live after an invalid rewrite.
-        errors = ingest(conn, collection, uri, did, rkey, cid if isinstance(cid, str) else "", commit.get("record") or {})
+        errors = ingest(conn, collection, uri, did, rkey, cid, commit.get("record") or {}, hint=hint)
         if errors:
             return ("invalid", f"{uri}: {errors[0]}")
-        return (op, uri)
+        return (op, f"{uri} (hidden until the indexer re-reads the repo)" if hint else uri)
     if op == "delete":
         if collection in CONSENT_NSIDS:
             delete_consent(conn, uri)
@@ -967,6 +1343,9 @@ def _is_v2(url: str) -> bool:
 # Event kinds the indexer acts on. #identity is not needed (handles are
 # resolved on demand) and would cost a database commit per frame.
 STREAM_KINDS = ("commit", "account", "sync")
+# handle_event results that may have deleted or scrubbed rows: the indexer
+# truncates the write-ahead log after them (checkpoint).
+_SCRUBBING_OPS = ("delete", "invalid", "account")
 
 
 def stream_url(base: str | None = None) -> str:
@@ -1017,8 +1396,6 @@ def _cursor_too_old(e: BaseException) -> bool:
     """A v2 handshake refused with HTTP 400 CursorTooOld."""
     response = getattr(e, "response", None)
     status = getattr(response, "status_code", None)
-    if status is None:
-        status = getattr(e, "status_code", None)  # websockets < 14
     if status != 400:
         return False
     body = getattr(response, "body", b"") or b""
@@ -1050,6 +1427,7 @@ async def index_loop(
     max_backoff: float = 60.0,
     drain: Callable[[str], object] | None = None,
     drain_interval: float = 5.0,
+    disputes: Callable[[], object] | None = None,
 ) -> int:
     """Follow Jetstream forever (or until ``stop_after`` relevant events),
     persisting the cursor so restarts and dropped connections resume without
@@ -1062,19 +1440,24 @@ async def index_loop(
     lag). With it, a background task works through pending_backfill every
     ``drain_interval`` seconds, one repo at a time in a worker thread, so a
     hidden repo comes back without an operator (R3-02). The global gap is
-    never cleared by it: only ``backfill --all`` does that."""
-    task = None
+    never cleared by it: only ``backfill --all`` does that.
+
+    ``disputes()``: load the dispute list (consentvid.disputes). With it, a
+    background task applies the list at start and every DISPUTES_EVERY_S
+    (refresh_disputes); when no list can be had, the index keeps serving
+    with the one it has, and ``stats`` says so."""
+    tasks = []
     if drain is not None:
-        task = asyncio.create_task(_drain_loop(conn, drain, drain_interval, on_event))
+        tasks.append(asyncio.create_task(_drain_loop(conn, drain, drain_interval, on_event)))
+    if disputes is not None:
+        tasks.append(asyncio.create_task(_disputes_loop(conn, disputes, DISPUTES_EVERY_S, on_event)))
     try:
         return await _index_loop(conn, on_event, stop_after, max_backoff)
     finally:
-        if task is not None:
+        for task in tasks:
             task.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError, Exception):  # stopping anyway
                 await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001 — stopping anyway
-                pass
 
 
 def jetstream_urls() -> list[str]:
@@ -1102,6 +1485,7 @@ async def _index_loop(conn, on_event, stop_after, max_backoff) -> int:
     base = urls[which]
     host = urlsplit(base).hostname
     failures = 0  # consecutive connections to this instance that got no frame
+    last_prune = time.monotonic()
     if _meta(conn, HOST_KEY) not in (None, host):
         # Seqs are per instance: another instance's seq would skip or replay.
         conn.execute("DELETE FROM meta WHERE key IN (?, ?)", (SEQ_KEY, HOST_KEY))
@@ -1170,6 +1554,11 @@ async def _index_loop(conn, on_event, stop_after, max_backoff) -> int:
                         result = ("invalid", f"event skipped: {type(e).__name__}: {e}")
                     _note_position(conn, event, host if _is_v2(base) else None, on_event)
                     conn.commit()
+                    if result is not None and result[0] in _SCRUBBING_OPS:
+                        checkpoint(conn)
+                    if time.monotonic() - last_prune >= PRUNE_EVERY_S:
+                        last_prune = time.monotonic()
+                        prune_withdrawals(conn)
                     if _is_v2(base) and plausible_seq(seq):
                         last_seq = seq
                     if result is None:
@@ -1181,10 +1570,8 @@ async def _index_loop(conn, on_event, stop_after, max_backoff) -> int:
                     if stop_after and n >= stop_after:
                         return n
         except (OSError, websockets.exceptions.WebSocketException, sqlite3.OperationalError) as e:
-            try:
+            with contextlib.suppress(sqlite3.Error):
                 conn.rollback()
-            except sqlite3.Error:
-                pass
             if _cursor_too_old(e):
                 # The seq is past Jetstream's retention. A timestamp cursor is
                 # clamped to the retention floor instead of refused, so resume
@@ -1401,6 +1788,48 @@ def due_pending(conn, now: str | None = None) -> str | None:
     return row["did"] if row is not None else None
 
 
+def read_verified(did: str, collection: str, listed, fetch=None) -> list:
+    """The records a listRecords of ``did``'s ``collection`` named, each
+    re-read with verify.fetch_verified (signature and Merkle proof, against
+    the DID's own key): those proven present, as VerifiedRecords (uri, cid,
+    value), so a backfill stores the proven CID and value and never what a
+    listing or a firehose claimed. Values are converted from DAG-CBOR to
+    atproto JSON (records.cbor_to_json: CID links such as a #pdsBlobRef blob
+    become {"$link": ...}). Entries naming another repo or collection are
+    passed through as listed (the backfill refuses them). Any failed read,
+    or a value that can't be converted, raises (and is logged): the backfill
+    fails as a whole and is retried, so nothing already indexed is revoked
+    or removed because of it (R2V-05). The newest commit rev read is kept
+    for the backfill's clear_desync (apply_verified_rev)."""
+    if fetch is None:
+        from consentvid.verify import fetch_verified as fetch
+    out = []
+    for r in listed:
+        try:
+            at = parse_at_uri(getattr(r, "uri", None))
+        except (ValueError, TypeError):
+            out.append(r)
+            continue
+        if at.did != did or at.collection != collection:
+            out.append(r)
+            continue
+        rec = fetch(at)
+        if getattr(rec, "proven", False):
+            _note_verified_rev(did, getattr(rec, "rev", None))
+        if rec.present:
+            try:
+                value = cbor_to_json(rec.value)
+            except (TypeError, ValueError, RecursionError) as e:
+                msg = (
+                    f"{at}: its verified record could not be converted ({type(e).__name__}: {e}); "
+                    "the repo is not updated"
+                )
+                _log.warning(msg)
+                raise ConsentVidError(msg) from e
+            out.append(dataclasses.replace(rec, value=value) if dataclasses.is_dataclass(rec) else rec)
+    return out
+
+
 DRAIN_BACKOFF_BASE_S = 30
 DRAIN_BACKOFF_MAX_S = 6 * 3600
 RELAY_LAG_RECHECK_S = 3600
@@ -1435,6 +1864,7 @@ async def drain_once(conn, drain: Callable[[str], object], on_event=None) -> str
         if on_event:
             on_event("drain", f"{did}: re-read failed ({type(e).__name__}: {e}); next try {due}")
         return did
+    checkpoint(conn)  # the re-read may have revoked or removed rows
     if on_event:
         on_event("drain", f"{did}: re-read")
     return did
@@ -1454,6 +1884,95 @@ async def _drain_loop(conn, drain, interval: float, on_event) -> None:
                 on_event("drain", f"drain tick failed ({type(e).__name__}: {e}); retrying")
 
 
+# ------------------------------------------------------------ dispute list ---
+
+
+def _dispute_keys(dl) -> list[tuple[str, str]]:
+    from consentvid.disputes import hash_hex
+
+    out = []
+    for e in dl.entries:
+        if e.kind == "contentHash":
+            out.append(("hash:" + hash_hex(e.value), e.reason))
+        else:
+            out.append((f"{e.kind}:{e.value}", e.reason))
+    return out
+
+
+def apply_dispute_list(conn, dl) -> None:
+    """Replace the stored dispute list with ``dl`` (a disputes.DisputeList),
+    in one transaction: queries see the old list or the new one, never a
+    mix."""
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("DELETE FROM disputed")
+        conn.executemany("INSERT INTO disputed (key, reason) VALUES (?, ?)", _dispute_keys(dl))
+        _set_meta(conn, DISPUTES_UPDATED_KEY, dl.updated)
+        _set_meta(conn, DISPUTES_FETCHED_KEY, dl.fetched_at or now_iso())
+        problem = f"the list could not be fetched; using the cached copy from {dl.fetched_at}" if dl.stale else ""
+        _set_meta(conn, DISPUTES_PROBLEM_KEY, problem)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def note_dispute_problem(conn, problem: str) -> None:
+    """Record that the dispute list could not be refreshed. The list
+    applied before (if any) stays in force; ``stats`` shows the problem."""
+    _set_meta(conn, DISPUTES_PROBLEM_KEY, problem[:500])
+    conn.commit()
+
+
+def dispute_list_state(conn) -> dict:
+    return {
+        "dispute_list_updated": _meta(conn, DISPUTES_UPDATED_KEY),
+        "dispute_list_fetched_at": _meta(conn, DISPUTES_FETCHED_KEY),
+        "dispute_list_entries": conn.execute("SELECT COUNT(*) FROM disputed").fetchone()[0],
+        "dispute_list_problem": _meta(conn, DISPUTES_PROBLEM_KEY) or None,
+    }
+
+
+async def refresh_disputes(conn, load: Callable[[], object], on_event=None) -> bool:
+    """Load the dispute list (``load``, run in a worker thread: it reads the
+    network) and apply it. On failure the index keeps serving with the list
+    it has (none, if it never had one), logs the problem and records it for
+    ``stats``. True if a list was applied."""
+    try:
+        dl = await asyncio.to_thread(load)
+    except Exception as e:  # noqa: BLE001 — never stop the index for this
+        problem = f"dispute list unavailable: {type(e).__name__}: {e}"[:500]
+        _log.warning("%s", problem)
+        note_dispute_problem(conn, problem)
+        if on_event:
+            on_event("disputes", problem)
+        return False
+    apply_dispute_list(conn, dl)
+    if on_event:
+        stale = " (cached copy: the list could not be fetched)" if getattr(dl, "stale", False) else ""
+        on_event("disputes", f"dispute list applied: {len(dl)} entries, updated {dl.updated}{stale}")
+    return True
+
+
+async def _disputes_loop(conn, load, interval: float, on_event) -> None:
+    """Refresh the dispute list now and then every ``interval`` seconds
+    (the index's hourly timer, as for prune_withdrawals). A quiet firehose
+    must not keep an old list in force, so this runs on its own timer, not
+    on events."""
+    while True:
+        try:
+            await refresh_disputes(conn, load, on_event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — e.g. a busy database: try again next time
+            if conn.in_transaction:
+                conn.rollback()
+            _log.warning("dispute list refresh failed: %s: %s", type(e).__name__, e)
+        await asyncio.sleep(interval)
+
+
 # ----------------------------------------------------------------- reads -----
 
 
@@ -1468,13 +1987,16 @@ def query_consents(
     include_revoked=False,
     include_expired=False,
     include_labeled=False,
+    include_disputed=False,
     limit: int | None = 50,
 ) -> list[sqlite3.Row]:
     """Consents granting ALL requested purposes/model classes/modalities, joined
     with their (indexed) video. By default only usable consents: not revoked,
     not expired, account active, and bound to the current video version.
     Only sidecar consents are ever stored as valid (validate_in_repo checks
-    the record key), so there is at most one per video."""
+    the record key), so there is at most one per video. Consents on the
+    stored dispute list (by content hash, consent or video URI, or DID) are
+    left out, even with ``include_revoked``, unless ``include_disputed``."""
     where, args = [], []
     for col, wanted in (("purposes", purposes), ("model_classes", model_classes), ("modalities", modalities)):
         if wanted:
@@ -1510,12 +2032,29 @@ def query_consents(
         ]
         if REQUIRE_SIGNAL_CHECK:
             where.append("c.did IN (SELECT did FROM accounts WHERE signals_at IS NOT NULL)")
+        if REQUIRE_VERIFIED_READ:
+            # Rows from live events wait for the re-read (REQUIRE_VERIFIED_READ).
+            where.append("c.unverified_since IS NULL AND v.unverified_since IS NULL")
+        where += [
+            # Revocation is per record, consent is about the bytes (V-01):
+            # bytes withdrawn by any record, or registered by two accounts,
+            # are never offered.
+            "NOT EXISTS (SELECT 1 FROM withdrawn_bytes w WHERE w.content_hash = v.content_hash)",
+            "NOT EXISTS (SELECT 1 FROM videos o WHERE o.content_hash = v.content_hash AND o.did != v.did)",
+        ]
     if not include_labeled:
         where.append(
             f"NOT EXISTS (SELECT 1 FROM json_each(COALESCE(v.self_labels, '[]')) l "
             f"WHERE l.value IN ({','.join('?' * len(SENSITIVE_SELF_LABELS))}))"
         )
         args.extend(SENSITIVE_SELF_LABELS)
+    if not include_disputed:
+        # v.content_hash is 'sha256-<hex>' (both record versions' views).
+        where.append(
+            "NOT EXISTS (SELECT 1 FROM disputed d WHERE d.key IN "
+            "('uri:' || c.uri, 'uri:' || c.video_uri, 'did:' || c.did, "
+            "'hash:' || substr(v.content_hash, 8)))"
+        )
     if not include_expired:
         where.append("(c.expires_at IS NULL OR c.expires_at > ?)")
         args.append(now_iso())
@@ -1563,6 +2102,7 @@ def stats(conn) -> dict:
         "cursor": _fmt_cursor(cursor),
         "seq": get_seq(conn),
         "gap_since": _fmt_cursor(_int_or_none(get_gap(conn))) if get_gap(conn) else None,
+        **dispute_list_state(conn),
     }
 
 

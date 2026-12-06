@@ -6,7 +6,14 @@ Authenticity, ISO 22144) fixes that by embedding a signed manifest *inside* the
 media file. We write a custom ``org.consentvid.consent`` assertion carrying the
 consent terms plus the at:// URIs of both the consent receipt and the video
 record, so a downstream holder can recover provenance — and re-sync revocation
-via :mod:`consentvid.resync` — from the file alone.
+via :mod:`consentvid.resync` — from the file alone. The contributor is named
+by DID only (it is in the consent's AT-URI anyway); their handle only on
+request (``consentvid embed-c2pa --include-handle``): every copy of a stamped
+file keeps what is embedded, also after the contributor withdraws.
+
+A stamp does not show current consent. Consent can be withdrawn, can expire
+or change after stamping, and C2PA readers don't check; the assertion says
+so, and that the record at consentUri must be re-checked before any use.
 
 C2PA and cryptography are optional; install with ``pip install -e ".[c2pa]"``.
 
@@ -63,9 +70,11 @@ def _sdk_version(c2pa) -> tuple[int, ...] | None:
 
 def _require_c2pa():
     try:
-        import c2pa  # noqa: F401
+        import c2pa
     except ImportError as e:
-        raise ConfigError('c2pa-python is required: pip install "consentvid[c2pa]"') from e
+        raise ConfigError(
+            'c2pa-python is required: in a checkout of the repository, pip install -e ".[c2pa]"'
+        ) from e
     v = _sdk_version(c2pa)
     if v is None or v < MIN_SDK_VERSION:
         need = ".".join(map(str, MIN_SDK_VERSION))
@@ -98,7 +107,9 @@ def ensure_signer_cert() -> tuple[Path, Path]:
         from cryptography.hazmat.primitives.asymmetric import ec
         from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
     except ImportError as e:
-        raise ConfigError('cryptography is required: pip install "consentvid[c2pa]"') from e
+        raise ConfigError(
+            'cryptography is required: in a checkout of the repository, pip install -e ".[c2pa]"'
+        ) from e
     import datetime
 
     # Fixed validity window: keeps the prototype cert deterministic.
@@ -224,6 +235,12 @@ def build_signer():
 
 
 SOURCE_INGREDIENT_LABEL = "consentvid-source"
+REVOCATION_NOTE = (
+    "This stamp does not show current consent: consent may have been withdrawn, may have expired or "
+    "changed since the file was stamped, and C2PA readers do not check. The authoritative consent is "
+    "the ATproto record at consentUri; re-check it (consentvid resync <file>) before any use."
+)
+
 
 def build_manifest_definition(
     *,
@@ -239,9 +256,10 @@ def build_manifest_definition(
 ) -> dict:
     """Assemble the C2PA manifest definition with the consent assertion.
 
-    ``contributor_handle`` must be the DID's bidirectionally verified handle,
-    or None: handles are mutable display names, the DID is the identifier,
-    and a DID is never put in a field called 'handle'."""
+    ``contributor_handle`` is None (the default from the CLI: the stamp names
+    the contributor by DID only) or, on request, the DID's bidirectionally
+    verified handle: handles are mutable display names, the DID is the
+    identifier, and a DID is never put in a field called 'handle'."""
     contributor = {"did": contributor_did}
     author = {"@type": "Person", "name": contributor_handle or contributor_did, "identifier": contributor_did}
     if contributor_handle:
@@ -267,14 +285,11 @@ def build_manifest_definition(
         "adultAttested": consent.get("adultAttested", False),
         "expiresAt": normalize_dt(consent.get("expiresAt")),
         "createdAt": normalize_dt(consent.get("createdAt")),
-        "revocationNote": (
-            "Authoritative consent is the ATproto record at consentUri. If that "
-            "record is deleted, consent is revoked; re-check before any use."
-        ),
+        "revocationNote": REVOCATION_NOTE,
     }
     return {
         "claim_generator_info": [{"name": "consentvid", "version": __version__}],
-        "title": video.get("title") or video_path.name,
+        "title": video.get("title") or "video",  # never the local file name
         "format": mime_for(video_path),
         "assertions": [
             {"label": CONSENT_ASSERTION_LABEL, "data": receipt},
@@ -362,8 +377,8 @@ def embed_consent(
 def read_manifest(path: Path) -> dict:
     """Read the embedded C2PA manifest back out as a dict (for verification)."""
     c2pa = _require_c2pa()
-    reader = c2pa.Reader(str(path))
-    return json.loads(reader.json())
+    with c2pa.Reader(str(path)) as reader:
+        return json.loads(reader.json())
 
 
 def extract_consent_receipt(path: Path) -> tuple[dict | None, str]:

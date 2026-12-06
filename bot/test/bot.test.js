@@ -2,11 +2,22 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import { runOnce } from '../src/bot.js'
+import { sealer } from '../src/seal.js'
 import { Store } from '../src/store.js'
-import { ALICE, BOB, BOT, ENV, json, makeD1, makeFetch, NOW, postView, quiet, tagged, videoEmbed, world } from './helpers.js'
+import { ALICE, BOB, BOT, ENV, json, makeD1, makeFetch, NOW, postView, quiet, tagged, TEST_SESSION_KEY, videoEmbed, world } from './helpers.js'
 
 const enc = new TextEncoder()
 const dec = new TextDecoder()
+
+// The session row as the bot reads it (the tokens are sealed in D1).
+async function openSession(db) {
+  const row = await new Store(db).getSession()
+  const s = await sealer(TEST_SESSION_KEY)
+  return {
+    access_jwt: await s.open(row.access_jwt, `access:${row.did}|${row.pds}`),
+    refresh_jwt: await s.open(row.refresh_jwt, `refresh:${row.did}|${row.pds}`),
+  }
+}
 
 async function run(db, w, { env = {}, now = NOW, log = quiet } = {}) {
   const fetchFn = makeFetch(w.routes)
@@ -25,6 +36,7 @@ test('replies once to a tagged video post, as a proper reply with the consent li
   const body = w.state.created[0]
   assert.equal(body.repo, BOT)
   assert.equal(body.collection, 'app.bsky.feed.post')
+  assert.match(body.rkey, /^[234567abcdefghij][234567abcdefghijklmnopqrstuvwxyz]{12}$/, 'a TID record key')
   const rec = body.record
   assert.deepEqual(rec.reply, { root: { uri: p.uri, cid: p.cid }, parent: { uri: p.uri, cid: p.cid } })
   assert.deepEqual(rec.langs, ['en'])
@@ -41,9 +53,9 @@ test('replies once to a tagged video post, as a proper reply with the consent li
   const again = await run(db, w, { now: NOW + 60_000 })
   assert.equal(again.summary.replied, 0)
   assert.equal(w.state.created.length, 1)
-  const row = await new Store(db).getReplied(p.uri)
+  const row = await new Store(db).getVideo(p.uri)
   assert.equal(row.status, 'done')
-  assert.equal(row.reply_uri, `at://${BOT}/app.bsky.feed.post/r1`)
+  assert.equal(row.reply_uri, `at://${BOT}/app.bsky.feed.post/${body.rkey}`)
 })
 
 test('ignores search hits without video, without the tag, or by the bot itself', async () => {
@@ -81,7 +93,7 @@ test('skips authors labeled bot (and remembers it)', async () => {
   assert.equal(summary.replied, 0)
   assert.equal(summary.skipped, 1)
   assert.equal(w.state.created.length, 0)
-  assert.equal((await new Store(db).getReplied(p.uri)).status, 'skipped-bot')
+  assert.equal((await new Store(db).getVideo(p.uri)).status, 'skipped-bot')
 })
 
 test('skips videos that already have a ConsentVid consent (bskyPostRef to that post)', async () => {
@@ -98,7 +110,7 @@ test('skips videos that already have a ConsentVid consent (bskyPostRef to that p
   const { summary, fetchFn } = await run(db, w)
   assert.equal(summary.replied, 0)
   assert.equal(w.state.created.length, 0)
-  assert.equal((await new Store(db).getReplied(p.uri)).status, 'skipped-consented')
+  assert.equal((await new Store(db).getVideo(p.uri)).status, 'skipped-consented')
   // The consent lookup went to the author's own PDS (from the DID document).
   const lr = fetchFn.calls.find((c) => c.key === 'com.atproto.repo.listRecords')
   assert.equal(lr.url.origin, 'https://pds.example')
@@ -160,16 +172,16 @@ test('notifications already seen are not processed again', async () => {
   const n = { ...postView(BOB, 'm1', { text: 'x', embed: videoEmbed(), createdAt: 'x' }), reason: 'mention', indexedAt: '2026-11-08T10:01:00Z' }
   w.state.notifications = [n]
   await run(db, w)
-  assert.equal(await new Store(db).getState('notif_seen'), '2026-11-08T10:01:00Z')
-  await new Store(db).putReplied(
-    { video: { uri: n.uri, cid: n.cid }, target: n, root: n, author: { did: BOB } },
-    { status: 'failed', bumpAttempts: true, now: 'x' },
-  ) // even if its row changed, the cursor keeps it out of the mention path
+  assert.equal(Date.parse(await new Store(db).getState('notif_seen')), Date.parse('2026-11-08T10:01:00Z'))
+  db.raw.prepare("UPDATE videos SET status = 'failed', attempts = 1 WHERE video_uri = ?").run(n.uri)
+  // even if its row changed, the cursor keeps it out of the mention path
   const again = await run(db, w, { now: NOW + 60_000 })
+  assert.equal(again.summary.queued, 0, 'not found again')
   assert.equal(again.summary.candidates, 1, 'only the retry pass sees it')
+  assert.equal(w.state.created.length, 1, 'and it finds the reply already posted')
 })
 
-test('per-author daily limit and per-run cap; unreached candidates are deferred for retry', async () => {
+test('per-author daily limit and per-run cap; unreached candidates stay queued for a later run', async () => {
   const db = makeD1()
   const w = world()
   w.state.search = Array.from({ length: 4 }, (_, i) => postView(ALICE, `a${i}`, tagged()))
@@ -178,9 +190,10 @@ test('per-author daily limit and per-run cap; unreached candidates are deferred 
   assert.equal(summary.replied, 3)
   const byAuthor = w.state.created.map((c) => c.record.reply.parent.uri.split('/')[2])
   assert.equal(byAuthor.filter((d) => d === ALICE).length, 2)
-  const s = new Store(db)
-  const deferred = await s.retryable(3, 10)
-  assert.ok(deferred.some((r) => r.last_error === 'deferred: run cap'))
+  const next = await run(db, w, { env: { MAX_PER_AUTHOR_PER_DAY: '2', MAX_PER_RUN: '3' }, now: NOW + 60_000 })
+  assert.equal(next.summary.replied, 1, 'the queued post of the other author')
+  const all = w.state.created.map((c) => c.record.reply.parent.uri.split('/')[2])
+  assert.deepEqual([all.filter((d) => d === ALICE).length, all.filter((d) => d === BOB).length], [2, 2])
 })
 
 test('daily global cap stops replies', async () => {
@@ -202,11 +215,11 @@ test('DRY_RUN logs instead of posting, and live mode later still replies', async
   const { summary, fetchFn } = await run(db, w, { env: { DRY_RUN: 'true' }, log: (m) => logs.push(m) })
   assert.equal(summary.dryRun, true)
   assert.equal(fetchFn.count('com.atproto.repo.createRecord'), 0)
-  assert.ok(logs.some((l) => l.startsWith('DRY_RUN would reply to')))
+  assert.ok(logs.some((l) => l.startsWith('DRY_RUN: would post one reply')))
   // Dry run again: not logged twice.
   logs.length = 0
   await run(db, w, { env: { DRY_RUN: 'true' }, now: NOW + 60_000, log: (m) => logs.push(m) })
-  assert.ok(!logs.some((l) => l.startsWith('DRY_RUN would reply')))
+  assert.ok(!logs.some((l) => l.startsWith('DRY_RUN:')))
   // Going live: the post is still answered.
   const live = await run(db, w, { now: NOW + 120_000 })
   assert.equal(live.summary.replied, 1)
@@ -254,7 +267,7 @@ test('expired access token: refreshSession once, retry, persist the new tokens',
   const refresh = fetchFn.calls.find((c) => c.key === 'com.atproto.server.refreshSession')
   assert.equal(refresh.init.headers.authorization, 'Bearer R1')
   assert.equal(refresh.init.method, 'POST')
-  assert.equal((await new Store(db).getSession()).access_jwt, 'A2')
+  assert.equal((await openSession(db)).access_jwt, 'A2')
 })
 
 test('refresh failure falls back to createSession, but at most every 10 minutes', async () => {
@@ -266,6 +279,18 @@ test('refresh failure falls back to createSession, but at most every 10 minutes'
   const r = await run(db, w, { now: NOW + 60_000 })
   assert.match(r.summary.error, /createSession backoff/)
   assert.equal(r.fetchFn.count('com.atproto.server.createSession'), 0)
+})
+
+test('a refresh that fails for another reason keeps the session and does not log in again', async () => {
+  const db = makeD1()
+  const w = world()
+  await run(db, w) // createSession at NOW
+  w.routes['app.bsky.notification.listNotifications'] = () => json(401, { error: 'AuthMissing' })
+  w.routes['com.atproto.server.refreshSession'] = () => json(503, { error: 'UpstreamFailure' })
+  const r = await run(db, w, { now: NOW + 20 * 60_000 }) // past the createSession backoff
+  assert.match(r.summary.error, /refreshSession: HTTP 503/)
+  assert.equal(r.fetchFn.count('com.atproto.server.createSession'), 0)
+  assert.equal((await openSession(db)).refresh_jwt, 'R1', 'the next run can retry the refresh')
 })
 
 test('missing secrets are reported, not thrown', async () => {
@@ -286,7 +311,7 @@ test('429 pauses the bot until ratelimit-reset and keeps the post for later', as
   assert.equal(summary.paused, true)
   const s = new Store(db)
   assert.equal(Number(await s.getState('paused_until')), reset * 1000)
-  const row = await s.getReplied(p.uri)
+  const row = await s.getVideo(p.uri)
   assert.equal(row.status, 'failed')
   assert.equal(row.attempts, 0, 'a rate limit does not spend an attempt')
   // While paused: nothing is called at all.
@@ -297,6 +322,22 @@ test('429 pauses the bot until ratelimit-reset and keeps the post for later', as
   w.routes['com.atproto.repo.createRecord'] = world({ created: w.state.created }).routes['com.atproto.repo.createRecord']
   const after = await run(db, w, { now: NOW + 31 * 60_000 })
   assert.equal(after.summary.replied, 1)
+})
+
+test('429 with only Retry-After pauses for that many seconds', async () => {
+  const db = makeD1()
+  const w = world()
+  w.state.search = [postView(ALICE, 'v1', tagged())]
+  w.routes['com.atproto.repo.createRecord'] = () => json(429, { error: 'RateLimitExceeded' }, { 'retry-after': '120' })
+  const { summary } = await run(db, w)
+  assert.equal(summary.paused, true)
+  assert.equal(Number(await new Store(db).getState('paused_until')), NOW + 120_000)
+})
+
+test('every request carries a timeout signal', async () => {
+  const { fetchFn } = await run(makeD1(), world({ search: [postView(ALICE, 'v1', tagged())] }))
+  assert.ok(fetchFn.calls.length > 0)
+  for (const c of fetchFn.calls) assert.ok(c.init.signal instanceof AbortSignal, c.key)
 })
 
 test('one failing post does not stop the run; it is retried up to 3 times', async () => {
@@ -310,10 +351,10 @@ test('one failing post does not stop the run; it is retried up to 3 times', asyn
   assert.equal(r1.summary.replied, 1)
   assert.equal(r1.summary.failed, 1)
   const s = new Store(db)
-  assert.equal((await s.getReplied(bad.uri)).attempts, 1)
+  assert.equal((await s.getVideo(bad.uri)).attempts, 1)
   await run(db, w, { now: NOW + 60_000 })
   await run(db, w, { now: NOW + 120_000 })
-  assert.equal((await s.getReplied(bad.uri)).attempts, 3)
+  assert.equal((await s.getVideo(bad.uri)).attempts, 3)
   const r4 = await run(db, w, { now: NOW + 180_000 })
   assert.equal(r4.fetchFn.calls.filter((c) => c.key === `plc.directory/${ALICE}`).length, 0, 'gives up after 3 attempts')
 })

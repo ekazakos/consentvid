@@ -13,6 +13,7 @@ VIDEO_CID = "bafyreie7sjgnuat5jzpmmnv6wr6hiyvpa4upftobv2rllnci5pleenf2xq"
 HASH = "sha256-" + "ab" * 32
 # Record keys (type tid). A consent shares its video's key (sidecar rule).
 K0, K1, K2, K3 = "3maaaaaaaaaa2", "3maaaaaaaaab2", "3maaaaaaaaac2", "3maaaaaaaaad2"
+EMPTY_DISPUTE_LIST = b'{"version": 1, "updated": "2026-01-01T00:00:00.000Z", "entries": []}'
 
 
 @pytest.fixture(autouse=True)
@@ -25,6 +26,7 @@ def _isolated_home(tmp_path, monkeypatch):
         "CONSENTVID_STORAGE",
         "CONSENTVID_R2_ENDPOINT",
         "CONSENTVID_VALIDATE",
+        "CONSENTVID_DISPUTE_LIST",
     ):
         monkeypatch.delenv(var, raising=False)
     import consentvid.identity as identity
@@ -50,13 +52,24 @@ def _isolated_home(tmp_path, monkeypatch):
 
     monkeypatch.setattr(signals, "_lookup", lambda did: signals.NONE)
     signals.clear_cache()
-    monkeypatch.setattr(resync, "_witness_lookup", lambda did: None)
+    # The witness is the lowest TID: older than every commit, so never STALE,
+    # but present (no witness makes a clip UNKNOWN under the rollback check).
+    monkeypatch.setattr(resync, "_witness_lookup", lambda did: "2222222222222")
     resync.clear_witness_cache()
     import consentvid.appview as appview
 
     # Existing AppView tests predate account-signal checks; tests of the
     # gate turn it back on.
     monkeypatch.setattr(appview, "REQUIRE_SIGNAL_CHECK", False)
+    # ... and verified re-reads of live (unsigned) events; tests of the
+    # hint handling turn it back on.
+    monkeypatch.setattr(appview, "REQUIRE_VERIFIED_READ", False)
+
+    # The dispute list: an empty one, offline, unless a test sets its own.
+    import consentvid.disputes as disputes
+
+    monkeypatch.setattr(disputes, "_fetch", lambda url: EMPTY_DISPUTE_LIST)
+    disputes.clear_cache()
 
     monkeypatch.setattr(_core, "_revoke_sleep", lambda s: None)
     monkeypatch.setattr(_core, "CONFIG_DIR", tmp_path / "home")
@@ -260,7 +273,7 @@ class MockHttpx:
         self.ConnectError = httpx.ConnectError
         self.HTTPError = httpx.HTTPError
 
-    def Client(self, **kw):  # noqa: N802 — mirrors httpx.Client
+    def Client(self, **kw):
         return self._httpx.Client(transport=self.transport, **kw)
 
     def _call(self, method, url, **kw):

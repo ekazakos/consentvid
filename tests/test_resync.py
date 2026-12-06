@@ -133,8 +133,9 @@ def test_legacy_manifest_without_cids_still_checked():
 
 
 def test_filter_manifest_and_legacy_keys():
+    inert = {"sha256": "ab" * 32, "contentUrl": URL, "encodingFormat": "video/*"}
     m = manifest(
-        {"@type": "cr:FileObject", "@id": "a", "cr:atUri": VURI, "cr:consentReceipt": {"atUri": CURI}},  # old keys
+        {"@type": "cr:FileObject", "@id": "a", "cr:atUri": VURI, "cr:consentReceipt": {"atUri": CURI}, **inert},
         {"@type": "cr:FileObject", "@id": "b", "cr:atUri": VURI, "cr:consentReceipt": {"atUri": CURI, "cid": "x"}},
     )
     m["@context"] = copy.deepcopy(LEGACY_CONTEXTS[0])
@@ -144,6 +145,7 @@ def test_filter_manifest_and_legacy_keys():
     # strict is the default: unverifiable consent is dropped; lenient keeps it
     assert rs.filter_manifest(m, results, "now")["distribution"] == []
     assert [f["@id"] for f in rs.filter_manifest(m, results, "now", strict=False)["distribution"]] == ["a"]
+    assert [f["@id"] for f in rs.quarantine_manifest(m, results, "now")["distribution"]] == ["a"]
 
 
 def test_legacy_context_accepted():

@@ -4,14 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'">
-<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="referrer" content="no-referrer">
 <title>Terms of use · consentvid</title>
 <meta name="description" content="How use of consentvid datasets is governed: by each clip's signed consent record, not a blanket licence.">
 <meta name="theme-color" content="#BF4416" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#682306" media="(prefers-color-scheme: dark)">
 <link rel="preload" href="fonts/Jersey25.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/IBMPlexSans-400-normal-latin.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="icon" type="image/svg+xml" href="favicon.svg?v=2">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body class="doc-page">
@@ -47,6 +47,7 @@
           <li><a href="#who-is-bound">Who these terms bind</a></li>
           <li><a href="#what-a-receipt-grants">What a consent record grants</a></li>
           <li><a href="#people">People in the video and age</a></li>
+          <li><a href="#disputes">Disputed clips</a></li>
           <li><a href="#bots">Bots, AI-usage preferences and labels</a></li>
           <li><a href="#withdrawal">Withdrawal</a></li>
           <li><a href="#for-contributors">For contributors: records are public</a></li>
@@ -57,7 +58,7 @@
       </div>
     </nav>
     <article class="doc">
-  <p class="small muted">Version 0.2, provisional, effective 3 December 2026. Issued by Evangelos Kazakos, maintainer of consentvid. These terms have not been reviewed by a lawyer and may change before the first dataset release. Every change gets a new version number and date, and earlier versions stay in the repository’s history. A change never widens what an existing consent record grants.</p>
+  <p class="small muted">Version 0.3, provisional, effective 5 December 2026. Issued by Evangelos Kazakos, maintainer of consentvid. These terms have not been reviewed by a lawyer and may change before the first dataset release. Every change gets a new version number and date, and earlier versions stay in the repository’s history. A change never widens what an existing consent record grants.</p>
   <p>consentvid datasets have no blanket licence. Each clip may be used only within the terms of
   its own <strong>consent record</strong>: a record in the contributor’s own ATproto repository, signed
   with that repository’s key (in manifests, the field <code>cv:consentReceipt</code>). Anyone may build a
@@ -88,13 +89,26 @@
   <p>Every consent record states who identifiably appears (<code>peoplePresent</code>: only the
   contributor, everyone shown having agreed, or no identifiable people) and that the contributor is
   an adult able to consent (<code>adultAttested</code>). These are self-declared under the
-  contributor’s key. A consent record without them is invalid. If you find a clip that contradicts its
-  declaration, for example identifiable bystanders in a clip marked <code>only-me</code>, stop using
-  it and report it. You can also email <a href="mailto:evangelos.kazakos@cvut.cz">evangelos.kazakos@cvut.cz</a>; until a
-  labeler service exists, such a report cannot remove a record from the contributor’s account.</p>
+  contributor’s key. A consent record without them is invalid. Contributors must be 18 or older, and a
+  clip must not show an identifiable child, even with a parent’s permission. If you find a clip that
+  contradicts its declaration, for example identifiable bystanders in a clip marked <code>only-me</code>,
+  or a child, stop using it and report it (see <a href="#disputes">Disputed clips</a>).</p>
   <p class="small muted">The command line, manifests and version-1 records spell these values in camelCase
   (<code>openWeights</code>, <code>onlyMe</code>, <code>allConsented</code>, <code>noIdentifiablePeople</code>);
   version-2 records use the kebab-case form. Both mean the same.</p>
+
+  <h2 id="disputes">Disputed clips</h2>
+  <p>Anyone who appears in a clip, or holds rights to it, and did not agree can dispute it by email to
+  <a href="mailto:evangelos.kazakos@cvut.cz">evangelos.kazakos@cvut.cz</a>, giving the post or record
+  address and whether they appear in it, hold rights to it, or it shows a child. The maintainer
+  acknowledges within 7 days and asks the contributor to respond within 14 days. If the contributor does
+  not respond, or the dispute is upheld, the clip is added to the public dispute list,
+  <a href="disputed.json"><code>consentvid.org/disputed.json</code></a>; a clip reported as showing a child
+  is listed at once while it is reviewed. A decision is made within 30 days, and an entry is removed if
+  the dispute is withdrawn or unfounded. <code>resync</code> and <code>export</code> leave listed clips
+  out by default. A listed clip may not be used: treat it like a withdrawn one, whether or not your tools
+  check the list. How the list handles personal data is described in the <a href="privacy.html">privacy
+  notice</a>.</p>
 
   <h2 id="bots">Bots, AI-usage preferences and labels</h2>
   <p>A consent record from an account that labels itself a bot (the <code>bot</code> self-label on its
@@ -109,9 +123,10 @@
   personal data must be withdrawable, GDPR Art. 7(3)). Before every use, and at least before each
   training run, run:</p>
   <pre tabindex="0"><code>consentvid resync manifest.json --write manifest.clean.json</code></pre>
-  <p>and use only the clips that remain. <code>resync</code> verifies each consent record against the
-  contributor’s signed repository; withdrawn, expired or modified clips must be deleted from your
-  copies. Clips that <code>resync</code> could not check are dropped too.</p>
+  <p>and use only the clips that remain, and run it at least every 30 days while you hold copies.
+  <code>resync</code> verifies each consent record against the contributor’s signed repository and
+  leaves out withdrawn, expired, modified and disputed clips, and clips it could not check. Stop using a
+  clip as soon as <code>resync</code> leaves it out, and delete it from all your copies within 30 days.</p>
 
   <h2 id="for-contributors">For contributors: records are public</h2>
   <p>Your video and consent records are public ATproto records. Relays, Jetstream and anyone
@@ -125,7 +140,7 @@
   want copied.
   Deleting or deactivating your ATproto account does <em>not</em> delete the video bytes on R2, IPFS or
   PeerTube: run <code>consentvid revoke &lt;video-uri&gt; --delete-bytes</code> for each video
-  first. Files on your own server and Bluesky posts are deleted with your account. IPFS copies pinned
+  first. Files uploaded to your Bluesky or ATproto server (your PDS) and Bluesky posts are deleted with your account; files you host anywhere else are not. IPFS copies pinned
   by others cannot be recalled.</p>
 
   <h2 id="models-trained">Models trained before a withdrawal</h2>
@@ -140,8 +155,8 @@
   signing key, that they recorded each clip or otherwise hold the rights to grant consent. If you
   believe a clip was contributed without that right, stop using it and report the account to its hosting
   server or, on Bluesky, with Report account; if the account is taken down (by the host or at the relay),
-  <code>resync</code> reports its clips as unavailable and drops them. You can also email <a href="mailto:evangelos.kazakos@cvut.cz">evangelos.kazakos@cvut.cz</a>; until a
-  labeler service exists, such a report cannot remove a record from the contributor’s account.</p>
+  <code>resync</code> reports its clips as unavailable and drops them. You can also dispute the clip (see
+  <a href="#disputes">Disputed clips</a>).</p>
 
   <h2 id="breach">If you break these terms</h2>
   <p>A use outside a clip’s consent record is a use without consent. These terms give no permission
@@ -156,8 +171,8 @@
 <footer class="foot">
   <div class="wrap">
     <p class="foot-l"><span class="wm" role="img" aria-label="consentvid"><img src="logo-small.svg" alt="" width="228" height="138"></span> <span class="muted">0.1.0</span></p>
-    <p>Code under Apache-2.0 · data use governed by each clip’s consent and the <a href="license.html">terms of use</a> · <a href="index.html#schemas">Schemas</a> · <a href="https://github.com/ekazakos/consentvid">Code</a> · <a href="mailto:evangelos.kazakos@cvut.cz">Contact</a></p>
-    <p class="muted">No cookies, no analytics, nothing loaded from third parties. Fonts: <a href="fonts/SOURCES.txt">sources and licences</a>.</p>
+    <p>Code under Apache-2.0 · data use governed by each clip’s consent and the <a href="license.html">terms of use</a> · <a href="privacy.html">Privacy</a> · <a href="index.html#schemas">Schemas</a> · <a href="https://github.com/ekazakos/consentvid">Code</a> · <a href="mailto:evangelos.kazakos@cvut.cz">Contact</a></p>
+    <p class="muted">No cookies, no analytics, nothing loaded from third parties. The site is hosted on GitHub Pages, which logs visitors’ IP addresses for security. Fonts: <a href="fonts/SOURCES.txt">sources and licences</a>.</p>
   </div>
 </footer>
 </body>

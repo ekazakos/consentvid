@@ -1,28 +1,45 @@
 # ConsentVid hashtag bot. See README.md for the wiring steps.
 name = "consentvid-bot"
 main = "src/index.js"
-compatibility_date = "2026-10-01"
-workers_dev = false   # cron-only: no public HTTP endpoint
+compatibility_date = "2026-12-01"
+workers_dev = false          # cron-only: no public HTTP endpoint
+preview_urls = false         # nor one per uploaded version
+upload_source_maps = false   # with observability on, wrangler would upload them by default
 
 [triggers]
-crons = ["* * * * *"]  # every minute (the free plan allows cron triggers)
+# Every minute (the free plan allows cron triggers). Do not remove it to stop the
+# bot: the runs also delete old rows (see README.md), so use PAUSED below instead.
+crons = ["* * * * *"]
 
 [vars]
-# Logs the replies it would post instead of posting them. Set to "false" only
-# after the account, D1 database, secrets and profile setup are done.
+# "false" posts real replies; anything else only logs the replies it would post.
+# This file ships with "false": for a first deploy in dry-run mode, see README.md.
 DRY_RUN = "false"
-# Where createSession/refreshSession go first. The session's DID document
-# then names the account's own PDS, which all later calls use.
+# "true" stops all Bluesky requests and replies, but the runs still expire old
+# queue rows and do the daily prune. The way to stop the bot (README.md).
+PAUSED = "false"
+# Where createSession/refreshSession go first (must be https:). The session's DID
+# document then names the account's own PDS, which all later calls use.
 BOT_ENTRYWAY = "https://bsky.social"
 APP_URL = "https://consentvid.org/app/"
-MAX_PER_RUN = "20"
+# The Workers Free plan allows 50 subrequests per run, and D1 queries count as
+# well as fetches. A run spends about 11 on its own work and at most 7 per reply,
+# so 4 replies fit (the bot also stops early on its own when the budget runs low).
+MAX_PER_RUN = "4"
 MAX_PER_DAY = "300"
 MAX_PER_AUTHOR_PER_DAY = "5"
+# Videos the bot works on per account per day, answered or not (skips and
+# failures count too), so one account cannot keep it busy.
+MAX_TRIES_PER_AUTHOR_PER_DAY = "10"
 # The bot account (public, not a secret).
 BOT_HANDLE = "consentvid.org"
 
-# Secrets (wrangler secret put ...), never in this file:
+# Secrets (npx wrangler secret put ...), never in this file. Listing them makes
+# `wrangler deploy` refuse to run while one is not set (`wrangler dev` only warns).
 #   BOT_APP_PASSWORD   an app password of the bot account
+#   SESSION_KEY        32 random bytes in base64 that seal the session tokens in D1
+[secrets]
+required = ["BOT_APP_PASSWORD", "SESSION_KEY"]
 
 [[d1_databases]]
 binding = "DB"
@@ -30,5 +47,16 @@ database_name = "consentvid-bot"
 database_id = "60e1ec93-6c4a-475e-bba5-aecb221f5192"
 migrations_dir = "migrations"
 
+# Workers Logs stay on for operations. The bot logs counts and fixed error
+# classes only: no post addresses, DIDs, handles or server text. Traces stay
+# off, since they would record subrequest URLs, which hold addresses and DIDs.
 [observability]
 enabled = true
+redact_query_string = true
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
+[observability.traces]
+enabled = false

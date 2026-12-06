@@ -26,3 +26,22 @@ web/app/app.js
 
 # Finder/iCloud conflict copies ("name 2.ext")
 * [0-9].*
+
+# Secrets and local environments (never committed).
+.env.*
+!.env.example
+*.env
+config.env
+*.pem
+*.key
+*.p12
+.dev.vars*
+node_modules/
+venv/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+npm-debug.log*
+.claude/settings.local.json
+CLAUDE.local.md

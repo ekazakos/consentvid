@@ -173,6 +173,11 @@ _URL_KINDS = ("url", "r2", "peertube")
 # Open-vocabulary consent fields: shown to researchers and in terminals.
 _VOCAB_LIST_FIELDS = ("purposes", "modelClasses", "modalities")
 _VOCAB_STR_FIELDS = ("captureProvenance", "compensation", "rightsBasis", "peoplePresent")
+# What a vocabulary value may look like (every knownValue does, in either
+# record version): plain ASCII, so a look-alike such as 'trаining' (Cyrillic
+# a) can't pass for a known value in a manifest or slip past an exact
+# comparison like the training-denied gate (V-09).
+VOCAB_VALUE_RE = re.compile(r"[a-z][a-zA-Z0-9-]{0,63}")
 
 
 def validate_record(nsid: str, record: dict, *, now: datetime | None = None) -> list[str]:
@@ -339,12 +344,12 @@ def _consent_rules(record: dict) -> list[str]:
             errors.append(f"{field} contains duplicates")
     for field in _VOCAB_LIST_FIELDS:
         vals = record.get(field)
-        if _str_list(vals) and any(has_unsafe_chars(x) for x in vals):
-            errors.append(f"{field} contains control or format characters")
+        if _str_list(vals) and not all(VOCAB_VALUE_RE.fullmatch(x) for x in vals):
+            errors.append(f"{field} values must be ASCII words matching {VOCAB_VALUE_RE.pattern}")
     for field in _VOCAB_STR_FIELDS:
         v = record.get(field)
-        if isinstance(v, str) and has_unsafe_chars(v):
-            errors.append(f"{field} contains control or format characters")
+        if isinstance(v, str) and not VOCAB_VALUE_RE.fullmatch(v):
+            errors.append(f"{field} must be an ASCII word matching {VOCAB_VALUE_RE.pattern}")
     created, expires = parse_dt(record.get("createdAt")), parse_dt(record.get("expiresAt"))
     if created and expires and expires <= created:
         errors.append("expiresAt must be after createdAt")
@@ -544,7 +549,7 @@ class _Ctx:
         'nsid#main' -> 'nsid'."""
         if ref.startswith("#"):
             ref = f"{self.nsid}{ref}"
-        return ref[: -len("#main")] if ref.endswith("#main") else ref
+        return ref.removesuffix("#main")
 
 
 def _validate_object(schema: dict, value, ctx: _Ctx, path: str) -> list[str]:

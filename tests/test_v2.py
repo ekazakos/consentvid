@@ -100,7 +100,8 @@ def test_closed_union_rejects_unknown_member():
         ({"purposes": ["training", "training"]}, "duplicates"),
         ({"modelClasses": []}, "minLength"),
         ({"compensation": "x" * 65}, "maxLength 64"),
-        ({"modalities": ["video‮"]}, "control or format"),
+        ({"modalities": ["video‮"]}, "ASCII word"),
+        ({"purposes": ["trаining"]}, "ASCII word"),  # V-09: Cyrillic a, a look-alike
         ({"expiresAt": "2025-01-01T00:00:00Z"}, "expiresAt must be after createdAt"),
     ],
 )
@@ -171,14 +172,14 @@ def test_view_and_record_round_trip():
 
 
 def test_v2_content_hash_is_the_blob_cid():
-    assert V2_HASH == raw_cid_from_sha256(HASH)
+    assert raw_cid_from_sha256(HASH) == V2_HASH
     assert versions.content_hash_of_cid(VIDEO_CID) is None  # dag-cbor, not raw
 
 
 # -------------------------------------------------------------- appview ----
 
 
-def _commit(did, coll, rkey, op, record=None, cid="bafyx"):
+def _commit(did, coll, rkey, op, record=None, cid=VIDEO_CID):
     return {"kind": "commit", "did": did, "time_us": 1,
             "commit": {"operation": op, "collection": coll, "rkey": rkey, "cid": cid, "record": record}}
 
@@ -186,8 +187,8 @@ def _commit(did, coll, rkey, op, record=None, cid="bafyx"):
 def _index_v2(conn, video=None, consent=None):
     video = video or video_v2_record()
     av.handle_event(conn, _commit(ALICE, V2, K1, "create", video, cid=compute_cid(video)))
-    av.handle_event(conn, _commit(ALICE, C2, K1, "create", consent or consent_v2_record(video_cid=compute_cid(video)),
-                                  cid="bafyc2"))
+    consent = consent or consent_v2_record(video_cid=compute_cid(video))
+    av.handle_event(conn, _commit(ALICE, C2, K1, "create", consent, cid=compute_cid(consent)))
     conn.commit()
 
 
@@ -284,7 +285,7 @@ def test_live_preference_deny_flags_training_consents():
     pref = {"$type": signals.AI_PREF_NSID, "scope": {"$type": f"{signals.AI_PREF_NSID}#globalScope"},
             "preferences": {"training": {"allow": False, "updatedAt": "2026-01-01T00:00:00Z"}},
             "updatedAt": "2026-01-01T00:00:00Z"}
-    op, msg = av.handle_event(conn, _commit(ALICE, signals.AI_PREF_NSID, "self", "create", pref))
+    _op, msg = av.handle_event(conn, _commit(ALICE, signals.AI_PREF_NSID, "self", "create", pref))
     conn.commit()
     assert "AI training denied" in msg and av.query_consents(conn) == []
 
@@ -507,13 +508,17 @@ def test_resync_stale_pds_is_dropped(monkeypatch):
     assert res.status == rs.STALE and res.verified
 
 
-def test_resync_witness_older_than_pds_is_fine_and_missing_witness_is_a_note(monkeypatch):
+def test_resync_witness_older_than_pds_is_fine_and_missing_witness_is_unknown(monkeypatch):
     monkeypatch.setattr(rs, "_witness_lookup", lambda did: "3maaaaaaaaaa2")
     item, fetch = _v2_item_and_fetch(rev="3maaaaaaaaaz2")
     assert rs.check(item, fetch=fetch).status == rs.VALID
     rs.clear_witness_cache()
     monkeypatch.setattr(rs, "_witness_lookup", lambda did: None)
+    # V-03: no witness means rollback can't be ruled out: UNKNOWN (dropped
+    # under --strict), unless the caller opts out, which leaves a note.
     res = rs.check(item, fetch=fetch)
+    assert res.status == rs.UNKNOWN and "rollback not checked" in res.reason
+    res = rs.check(item, fetch=fetch, rollback_check=False)
     assert res.status == rs.VALID and "rollback not checked" in res.reason
 
 
@@ -613,11 +618,11 @@ def test_export_reads_both_versions_and_skips_labels_and_conflicts(fake_client, 
     assert r.exit_code == 0, r.output
     ids = {fo["@id"] for fo in json.loads(out.read_text())["distribution"]}
     assert ids == {f"{ALICE}/{K1}", f"{ALICE}/3maaaaaaaaad2"} and "self-labeled sexual" in r.output
-    r = run("export", str(out), "--repo", "alice.test", "--include-labeled")
+    r = run("export", str(out), "--repo", "alice.test", "--include-labeled", "--force")
     assert len(json.loads(out.read_text())["distribution"]) == 3
     signals.clear_cache()
     monkeypatch.setattr(signals, "_lookup", lambda did: signals.AccountSignals(bot=True))
-    r = run("export", str(out), "--repo", "alice.test")
+    r = run("export", str(out), "--repo", "alice.test", "--force")
     assert r.exit_code != 0 and "bot" in r.output
 
 

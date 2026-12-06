@@ -258,16 +258,19 @@ def download_blob(did: str, cid: str, dest_dir: Path, *, max_bytes: int = MAX_BL
     path = Path(fd.name)
     h, n = hashlib.sha256(), 0
     try:
-        with fd, httpx.Client(follow_redirects=False, timeout=60.0, transport=_transport) as client:
-            with client.stream("GET", url) as resp:
-                if resp.status_code != 200:
-                    raise ConsentVidError(f"the PDS answered {resp.status_code} for the video blob")
-                for chunk in resp.iter_bytes():
-                    n += len(chunk)
-                    if n > max_bytes:
-                        raise ConsentVidError(f"the video blob is larger than {max_bytes} bytes")
-                    h.update(chunk)
-                    fd.write(chunk)
+        with (
+            fd,
+            httpx.Client(follow_redirects=False, timeout=60.0, transport=_transport) as client,
+            client.stream("GET", url) as resp,
+        ):
+            if resp.status_code != 200:
+                raise ConsentVidError(f"the PDS answered {resp.status_code} for the video blob")
+            for chunk in resp.iter_bytes():
+                n += len(chunk)
+                if n > max_bytes:
+                    raise ConsentVidError(f"the video blob is larger than {max_bytes} bytes")
+                h.update(chunk)
+                fd.write(chunk)
         if "sha256-" + h.hexdigest() != want:
             raise ConsentVidError("the PDS served bytes that don't match the post's video CID")
     except BaseException:

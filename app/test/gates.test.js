@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { decideTraining, isBotProfile, mp4MetadataRegions, scanMetadata } from '../src/gates.js'
+import { DAMAGED, decideTraining, isBotProfile, mp4MetadataRegions, scanMetadata, UNKNOWN_CONTAINER } from '../src/gates.js'
 
 const PREF = 'community.lexicon.preference.ai'
 const pref = (scope, allow) => ({ $type: PREF, scope, preferences: { training: { allow } } })
@@ -52,24 +52,40 @@ function concat(...parts) {
 
 const FTYP = box('ftyp', 'isom\u0000\u0000\u0002\u0000isomiso2')
 
+// Since the 2026-12-04 audit the scan walks the box tree, so these use
+// well-formed boxes (the old ones put free text inside moov, which now reads
+// as a damaged structure).
+const MVHD = box('mvhd', new Uint8Array(100))
+
 test('metadata scan looks only outside mdat in MP4', () => {
-  const clean = concat(FTYP, box('moov', 'trak mvhd stuff'), box('mdat', 'random loci mebx bytes'))
+  const clean = concat(FTYP, box('moov', MVHD), box('mdat', 'random loci mebx bytes'))
   assert.equal(mp4MetadataRegions(clean).length, 2)
   assert.deepEqual(scanMetadata(clean), [])
-  const loc = new Uint8Array([0xa9, ...new TextEncoder().encode('xyz+50.08+014.42/')])
-  const dirty = concat(FTYP, box('moov', box('udta', loc)), box('mdat', 'x'))
+  const xyz = new Uint8Array([0, 0, 0, 26, 0xa9, ...new TextEncoder().encode('xyz\u0000\u000e\u0000\u0000+50.08+014.42/')])
+  const dirty = concat(FTYP, box('moov', concat(MVHD, box('udta', xyz))), box('mdat', 'x'))
   assert.deepEqual(scanMetadata(dirty), ['GPS location (©xyz)'])
-  const apple = concat(FTYP, box('moov', 'keys com.apple.quicktime.location.ISO6709 mebx'), box('mdat', 'x'))
+  const name = 'com.apple.quicktime.location.ISO6709'
+  const keys = box('keys', concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 8 + name.length]), new TextEncoder().encode(`mdta${name}`)))
+  const meta = box('meta', concat(new Uint8Array(4), box('hdlr', concat(new Uint8Array(8), new TextEncoder().encode('mdta'), new Uint8Array(13))), keys))
+  const mebx = box('trak', box('mdia', concat(
+    box('hdlr', concat(new Uint8Array(8), new TextEncoder().encode('meta'), new Uint8Array(13))),
+    box('minf', box('stbl', box('stsd', concat(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]), box('mebx', new Uint8Array(8)))))))))
+  const apple = concat(FTYP, box('moov', concat(MVHD, meta, mebx)), box('mdat', 'x'))
   assert.deepEqual(scanMetadata(apple), ['GPS location (Apple)', 'Apple timed metadata track'])
 })
 
-test('other containers: whole file, long markers only', () => {
+test('other containers: whole file, long markers only, and always "unknown container"', () => {
   const webm = new TextEncoder().encode('\u001aEß£ loci mebx <x:xmpmeta ')
   assert.equal(mp4MetadataRegions(webm), null)
-  assert.deepEqual(scanMetadata(webm), ['XMP metadata'])
+  assert.deepEqual(scanMetadata(webm), ['XMP metadata', UNKNOWN_CONTAINER])
+  assert.deepEqual(scanMetadata(new TextEncoder().encode('\u001aEß£ nothing here')), [UNKNOWN_CONTAINER])
 })
 
-test('a broken box structure falls back to the whole-file scan', () => {
+test('a broken box structure falls back to the whole-file scan and says so', () => {
   const broken = concat(box('ftyp', 'isom'), new Uint8Array([0, 0, 0, 3, 0x6d, 0x6f, 0x6f, 0x76]))
   assert.equal(mp4MetadataRegions(broken), null)
+  assert.deepEqual(scanMetadata(broken), [DAMAGED])
+  // A well-formed top level with a broken box inside moov.
+  const inner = concat(FTYP, box('moov', box('udta', 'not a box')), box('mdat', 'x'))
+  assert.deepEqual(scanMetadata(inner), [DAMAGED])
 })

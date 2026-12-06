@@ -53,17 +53,59 @@ com.atproto.sync.getLatestCommit names the newest revision it has seen. A
 PDS whose signed commit is older than that served a rolled-back (or stale)
 repo, which could resurrect a withdrawn consent: STALE, dropped. The relay
 is asked first, so a commit made between the two reads can't cause a false
-alarm. A relay that can't answer only adds a note. Separately, verify
-refuses commits whose rev is more than five minutes in the future.
+alarm. Rollback detection depends on that witness: a clip whose relay names
+no revision is UNKNOWN (dropped under --strict) unless ``rollback_check``
+is False, which only adds a note; with ``relay_status=False`` it is not
+checked at all (a note says so). The witness is cached for one run only
+(check_all and api.check start with reset_caches). Separately, verify
+refuses commits whose rev is more than five minutes in the future. Every
+proven read about the clip is compared with the witness: consent, video,
+the Bluesky post behind a ``bsky`` video, and the account-signal reads.
+
+Time budgets (R2V-01): a contributor's own PDS decides how many reads a clip
+needs and how long each takes, so each clip is checked within
+identity.CLIP_BUDGET_S of wall clock, and each account's reads within an
+allowance for the run that grows with its number of clips. Past either the
+clip is UNKNOWN (dropped under --strict); an account that spent its
+allowance gets UNKNOWN for its later clips at once. check_all gives a free
+worker a clip of the account with the fewest clips in flight, and a clip
+waiting for another
+clip's lookup of the same account waits no longer than its own budget, so a
+slow account can't hold up the others.
+
+Revocation by bytes: consent is about a video, and the same bytes can be
+registered twice (by a copier under another account, or twice by one
+contributor). check_all drops every entry of a sha256 that is listed under
+more than one account or that is withdrawn (revoked, expired, modified,
+invalid) in any entry: DISPUTED_BYTES. Only the entries of the manifest
+being checked are compared.
+
+UNKNOWN ("couldn't check": network trouble) is only ever given to an entry
+that passes offline_problem (a 64-hex sha256, a video encodingFormat, a
+plain public https contentUrl that no Croissant loader special-cases), so
+whatever --lenient keeps is at least inert for a loader. Its consent may
+still have been withdrawn: quarantine_manifest keeps such entries apart.
+
+Dispute list (consentvid.disputes): check_all(disputes=...) makes a clip
+whose content hash, video or consent URI, or contributor DID is listed
+DISPUTED (dropped), whatever else it is. Entries the manifest itself names
+as listed are not read at all; the verified video URI is matched too. The
+match is offline. A DISPUTED entry withdraws its bytes (dispute_shared_bytes).
+
+Expiry is judged against the local clock when resync runs: a clip that
+expires later, during training, is not caught by this run.
 
 No login is needed: everything read here is public.
 """
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import os
+import re
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, fields
 from datetime import datetime
 from urllib.parse import urlsplit
@@ -82,12 +124,15 @@ from consentvid.errors import ConsentVidError, RepoUnavailable, VerificationErro
 from consentvid.records import (
     CONSENT_NSIDS,
     VIDEO_FOR_CONSENT,
+    VIDEO_MIME_TYPES,
     check_public_host,
+    https_url_error,
     is_expired,
     is_ipfs_cid,
     is_tid,
     normalize_dt,
     parse_at_uri,
+    url_host_port_error,
 )
 from consentvid.storage import public_url
 from consentvid.validate import validate_in_repo
@@ -108,14 +153,16 @@ BOT_ACCOUNT = "bot-account"  # the account labels itself a bot
 CONFLICTING_PREFERENCE = "conflicting-preference"  # its AI-usage preference denies training
 LABELED = "labeled"  # the video carries a sensitive self-label
 STALE = "stale"  # the PDS served an older repo revision than the relay has seen
+DISPUTED_BYTES = "disputed-bytes"  # the same bytes are withdrawn, or registered by another account
+DISPUTED = "disputed"  # listed on the project's dispute list (consentvid.disputes)
 
 STATUSES = (
     VALID, REVOKED, EXPIRED, MODIFIED, INVALID, UNATTESTED, UNAVAILABLE, UNBOUND,
-    BOT_ACCOUNT, CONFLICTING_PREFERENCE, LABELED, STALE, UNKNOWN,
+    BOT_ACCOUNT, CONFLICTING_PREFERENCE, LABELED, STALE, DISPUTED, DISPUTED_BYTES, UNKNOWN,
 )
 DROP_STATUSES = (
     REVOKED, EXPIRED, MODIFIED, INVALID, UNATTESTED, UNAVAILABLE, UNBOUND,
-    BOT_ACCOUNT, CONFLICTING_PREFERENCE, LABELED, STALE,
+    BOT_ACCOUNT, CONFLICTING_PREFERENCE, LABELED, STALE, DISPUTED, DISPUTED_BYTES,
 )
 
 
@@ -550,6 +597,40 @@ def _receipt_mismatch(receipt: dict, c: dict) -> str | None:
 
 
 _LOADER_SPECIAL_HOSTS = ("github.com", "gitlab.com", "huggingface.co")
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+# encodingFormat values an entry that couldn't be checked may carry: what
+# the exporter writes (a video type, or octet-stream when the record names
+# none). Loaders act on others ('git+https' -> git clone, no hash check).
+_OFFLINE_FORMATS = VIDEO_MIME_TYPES | {"application/octet-stream"}
+
+
+def offline_problem(
+    sha256: str | None, content_url: str | None, encoding_format: str | None, *, legacy: bool = False,
+    c2pa: bool = False,
+) -> str | None:
+    """Why an entry fails the checks that need no network, or None. They
+    guard entries kept without verification (--lenient): such an entry was
+    never compared with a signed record, so it must at least be inert for
+    a Croissant loader. ``c2pa``: a C2PA input (no URL or format)."""
+    if not isinstance(sha256, str) or not _SHA256_HEX_RE.fullmatch(sha256):
+        return "sha256 must be 64 lowercase hex characters"
+    if c2pa:
+        return None
+    formats = _OFFLINE_FORMATS | ({LEGACY_ENCODING_FORMAT} if legacy else set())
+    if encoding_format not in formats:
+        return f"encodingFormat {str(encoding_format)[:40]!r} is not a video type"
+    why = https_url_error(content_url) or url_host_port_error(content_url)
+    if why:
+        return f"contentUrl {why}"
+    if urlsplit(content_url).netloc.lower().startswith(_LOADER_SPECIAL_HOSTS):
+        return "contentUrl names a host Croissant loaders special-case"
+    return None
+
+
+def _item_offline_problem(item: Item) -> str | None:
+    return offline_problem(
+        item.sha256, item.content_url, item.encoding_format, legacy=item.legacy, c2pa=item.c2pa_state is not None
+    )
 
 
 def _url_matches(url: str, ref: dict) -> bool:
@@ -612,11 +693,15 @@ def _is_transient(e: BaseException | None) -> bool:
         x = x.__cause__ or x.__context__
     if any(isinstance(x, ssl.SSLError) for x in chain):
         return False
-    from consentvid.identity import ResponseTooLarge
+    from consentvid.identity import DeadlineExceeded, ResponseTooLarge
 
     seen = set()
     while e is not None and id(e) not in seen:
         seen.add(id(e))
+        # A clip's or account's time budget ran out (R2V-01): "couldn't
+        # check", like a network failure (UNKNOWN, dropped under --strict).
+        if isinstance(e, DeadlineExceeded):
+            return True
         # Over the size/time budget: the server's doing, never "transient"
         # (its __context__ may be the httpx timeout that the deadline caused).
         if isinstance(e, ResponseTooLarge):
@@ -643,6 +728,19 @@ def _fetch_failure(what: str, e: Exception) -> tuple[str, str]:
     return INVALID, f"could not verify {what}: {type(e).__name__}: {e}"
 
 
+def read_failure(what: str, e: Exception) -> tuple[str, str]:
+    """(status, reason) for any failed read about a clip: an unavailable
+    account (REVOKED if deleted), a failed proof (INVALID), else
+    _fetch_failure (UNKNOWN only for transient network trouble)."""
+    if isinstance(e, RepoUnavailable):
+        if e.status == "deleted":
+            return REVOKED, f"{what}: account deleted"
+        return UNAVAILABLE, f"{what}: account {e.status}"
+    if isinstance(e, VerificationError):
+        return INVALID, f"{what} proof failed: {e}"
+    return _fetch_failure(what, e)
+
+
 # ---------------------------------------------------------- relay status ---
 
 
@@ -657,9 +755,12 @@ def _relay_lookup_impl(did: str) -> tuple[bool, str | None] | None:
     """(active, status) per the relay, or None when it says nothing useful
     (RepoNotFound: a relay only knows repos it crawls; network errors)."""
     from consentvid.appview import relay_repo_status
+    from consentvid.identity import DeadlineExceeded
 
     try:
         return relay_repo_status(_relay_url(), did)
+    except DeadlineExceeded:
+        raise  # this clip's budget, not the relay's answer: never cached
     except Exception:  # noqa: BLE001 — no information: keep the PDS verdict
         return None
 
@@ -675,17 +776,20 @@ def relay_status_of(did: str) -> tuple[bool, str | None] | None:
     IDENTITY_TTL, even from concurrent check_all workers."""
     import time
 
-    from consentvid.identity import IDENTITY_TTL
+    from consentvid.identity import IDENTITY_TTL, acquire_within_budget
 
     with _relay_guard:
         lock = _relay_locks.setdefault(did, threading.Lock())
-    with lock:
+    acquire_within_budget(lock, "waiting for the relay's account status")
+    try:
         hit = _relay_cache.get(did)
         if hit is not None and time.monotonic() - hit[0] <= IDENTITY_TTL:
             return hit[1]
         answer = _relay_lookup(did)
         _relay_cache[did] = (time.monotonic(), answer)
         return answer
+    finally:
+        lock.release()
 
 
 def clear_relay_cache() -> None:
@@ -697,9 +801,12 @@ def _witness_lookup_impl(did: str) -> str | None:
     """The newest repo rev the relay has seen for ``did``
     (com.atproto.sync.getLatestCommit), or None if it can't say."""
     from consentvid.appview import relay_latest_rev
+    from consentvid.identity import DeadlineExceeded
 
     try:
         return relay_latest_rev(_relay_url(), did)
+    except DeadlineExceeded:
+        raise  # this clip's budget, not the relay's answer: never cached
     except Exception:  # noqa: BLE001 — no witness: only a note
         return None
 
@@ -714,11 +821,12 @@ def witness_rev_of(did: str) -> str | None:
     cache never causes a false alarm."""
     import time
 
-    from consentvid.identity import IDENTITY_TTL
+    from consentvid.identity import IDENTITY_TTL, acquire_within_budget
 
     with _relay_guard:
         lock = _relay_locks.setdefault(f"witness:{did}", threading.Lock())
-    with lock:
+    acquire_within_budget(lock, "waiting for the relay's rollback witness")
+    try:
         hit = _witness_cache.get(did)
         if hit is not None and time.monotonic() - hit[0] <= IDENTITY_TTL:
             return hit[1]
@@ -726,6 +834,8 @@ def witness_rev_of(did: str) -> str | None:
         rev = rev if is_tid(rev) else None
         _witness_cache[did] = (time.monotonic(), rev)
         return rev
+    finally:
+        lock.release()
 
 
 def clear_witness_cache() -> None:
@@ -739,6 +849,16 @@ def stale_against(witnessed: str | None, record) -> bool:
     return bool(getattr(record, "proven", False) and is_tid(rev) and is_tid(witnessed) and rev < witnessed)
 
 
+def rollback_note(relay_status: bool, witnessed: str | None) -> str | None:
+    """Why a verified read could not be checked for a rollback, or None:
+    relay checks off, or the relay named no revision for the repo."""
+    if not relay_status:
+        return "rollback not checked: relay checks are off"
+    if witnessed is None:
+        return "rollback not checked: the relay named no revision for this repo"
+    return None
+
+
 # ----------------------------------------------------------------- check ---
 
 
@@ -750,13 +870,65 @@ def check(
     fetch=fetch_verified,
     relay_status: bool = True,
     include_labeled: bool = False,
+    rollback_check: bool = True,
 ) -> Result:
     """Classify one clip. ``relay_status``: also ask the relay whether the
     account is active and which revision it has seen (see the module
-    docstring). ``include_labeled``: keep videos with sensitive self-labels."""
+    docstring); without it rollback is not checked (a note says so).
+    ``rollback_check`` (with ``relay_status``): a clip that passes every
+    other check but whose repo the relay names no revision for is UNKNOWN,
+    not VALID; False makes that a note. ``include_labeled``: keep videos
+    with sensitive self-labels.
+
+    The clip is checked within identity.CLIP_BUDGET_S of wall clock, its
+    reads charged to the account's allowance for the run; past either (an
+    account that spent its allowance earlier in the run: at once, after the
+    offline checks), the clip is UNKNOWN."""
+    from consentvid import identity
+
+    with identity.time_budget(identity.CLIP_BUDGET_S, _item_did(item)):
+        try:
+            return _check(
+                item,
+                now=now,
+                min_provenance=min_provenance,
+                fetch=fetch,
+                relay_status=relay_status,
+                include_labeled=include_labeled,
+                rollback_check=rollback_check,
+            )
+        except identity.DeadlineExceeded as e:
+            return _out_of_time(item, str(e))
+
+
+def _out_of_time(item: Item, why: str) -> Result:
+    """UNKNOWN for a clip whose time budget ran out (INVALID instead if the
+    entry fails offline_problem, as for every UNKNOWN)."""
+    problem = _item_offline_problem(item)
+    if problem:
+        return Result(item.id, item.name, item.consent_uri, INVALID, problem)
+    return Result(item.id, item.name, item.consent_uri, UNKNOWN, f"could not check in time: {why}")
+
+
+def _check(
+    item: Item,
+    *,
+    now: datetime | None,
+    min_provenance: str | None,
+    fetch,
+    relay_status: bool,
+    include_labeled: bool,
+    rollback_check: bool,
+) -> Result:
     res = Result(item.id, item.name, item.consent_uri, UNKNOWN)
 
     def done(status, reason="", verified=False):
+        if status == UNKNOWN:
+            # Only an entry that is inert for a loader may be "couldn't
+            # check" (--lenient keeps those unverified).
+            problem = _item_offline_problem(item)
+            if problem:
+                status, reason, verified = INVALID, problem, False
         res.status, res.reason, res.verified = status, reason, verified
         return res
 
@@ -802,11 +974,22 @@ def check(
         return done(status, reason)
 
     # -- consent ------------------------------------------------------------
+    # The offline checks are done: from here on everything is network I/O,
+    # within the clip's time budget (an account that spent its allowance
+    # earlier in the run stops here at once).
+    from consentvid.identity import check_budget
+
+    check_budget(f"check of {item.consent_uri}")
     # The relay's witness is read BEFORE the PDS: a commit made in between
     # can then only make the PDS newer, never look like a rollback.
     witnessed = witness_rev_of(consent_at.did) if relay_status else None
-    if relay_status and witnessed is None:
-        notes.append("rollback not checked: the relay named no revision for this repo")
+    no_witness = None
+    if not relay_status:
+        notes.append(rollback_note(relay_status, witnessed))
+    elif witnessed is None:
+        no_witness = rollback_note(relay_status, witnessed)
+        if not rollback_check:
+            notes.append(no_witness)
     try:
         consent = fetch(consent_at)
     except RepoUnavailable as e:
@@ -890,21 +1073,35 @@ def check(
         # the pinned version (read with a proof) and embed that blob.
         from consentvid import bsky
 
+        stale_post = []
+
+        def witnessed_fetch(at):
+            # The post is in the same repo: its read must not be older than
+            # the relay's witness either (R2V-07a).
+            rec = fetch(at)
+            if stale_against(witnessed, rec):
+                stale_post.append(rec.rev)
+            return rec
+
         try:
-            problem = bsky.check_post(ref, consent_at.did, fetch)
+            problem = bsky.check_post(ref, consent_at.did, witnessed_fetch)
         except RepoUnavailable as e:
             return done(UNAVAILABLE, f"post repo {e.status}")
         except VerificationError as e:
             return done(INVALID, f"post proof failed: {e}")
         except Exception as e:  # noqa: BLE001
             return pds_failure("post", e)
+        if stale_post:
+            return done(
+                STALE, f"the PDS served the post at repo revision {stale_post[0]}, older than the {witnessed} the relay has seen", True
+            )
         if problem:
             kind, why = problem
             return done({"gone": UNAVAILABLE, "modified": MODIFIED}.get(kind, INVALID), why, True)
         try:
             bsky.url_for_ref(ref)  # the PDS that serves the blob (cached for _file_object)
-        except Exception as e:  # noqa: BLE001
-            return done(UNKNOWN, f"couldn't resolve the PDS serving the video: {type(e).__name__}: {e}")
+        except Exception as e:  # noqa: BLE001 — classified like every other read
+            return done(*read_failure("the PDS serving the video", e))
 
     # -- self-labels and account signals ------------------------------------
     sensitive = sorted(set(v.get("labels") or []) & set(SENSITIVE_SELF_LABELS))
@@ -914,8 +1111,17 @@ def check(
 
     try:
         account = signals.account_signals(consent_at.did)
-    except Exception as e:  # noqa: BLE001 — fail closed: unknown, dropped under --strict
-        return done(UNKNOWN, f"couldn't check the account's bot label / AI-usage preferences: {type(e).__name__}: {e}")
+    except Exception as e:  # noqa: BLE001 — fail closed; UNKNOWN only for network trouble
+        return done(*read_failure("the account's bot label / AI-usage preferences", e))
+    if is_tid(witnessed) and is_tid(account.rev) and account.rev < witnessed:
+        # A profile or AI-preference read older than the witness could hide
+        # a new bot label or a training denial (R2V-07a).
+        return done(
+            STALE,
+            f"the PDS served the account's profile / AI preferences at repo revision {account.rev}, "
+            f"older than the {witnessed} the relay has seen",
+            True,
+        )
     if account.bot:
         return done(BOT_ACCOUNT, account.conflicts(c) or "bot account", True)
     conflict = account.conflicts(c)
@@ -955,13 +1161,169 @@ def check(
     formats = {rebuilt["encodingFormat"]} | ({LEGACY_ENCODING_FORMAT} if item.legacy else set())
     if item.encoding_format not in formats:
         return done(MODIFIED, "manifest's encodingFormat differs from the signed video record", True)
+    if no_witness and rollback_check:
+        # Everything checks out, but nothing shows this signed commit is
+        # the repo's newest: a replayed old one would look the same.
+        return done(UNKNOWN, f"{no_witness} (a replayed older commit could hide a withdrawal)")
     if not item.consent_cid:
         notes.append("manifest does not pin the consent CID")
     res._verified = clip
     return done(VALID, "; ".join(notes), True)
 
 
-def check_all(items: list[Item], *, workers: int = 8, **kw) -> list[Result]:
+def reset_caches() -> None:
+    """Start a run from nothing cached: DID documents, handles, checked host
+    addresses, the relay's account status and rollback witness, account
+    signals, and verify's once-per-DID refresh allowance. A long-lived
+    process (the API, the AppView) then never judges a clip with an
+    identity or witness from an earlier run. Also gives every host its
+    retry budget back and starts the per-account time budgets afresh."""
+    from consentvid import identity, signals, verify
+
+    identity.clear_caches()
+    identity.reset_retry_budget()
+    identity.reset_budgets()
+    verify.reset_refreshes()
+    clear_relay_cache()
+    clear_witness_cache()
+    signals.clear_cache()
+
+
+def _withdraws_bytes(r: Result) -> bool:
+    """Does ``r`` say its bytes must not be used, whoever else lists them
+    (see dispute_shared_bytes)? Revoked, expired or on the dispute list;
+    modified or invalid only when a signed record says so (not a malformed
+    manifest entry)."""
+    return r.status in (REVOKED, EXPIRED, DISPUTED) or (r.status in (MODIFIED, INVALID) and r.verified)
+
+
+def listed_reason(item: Item, disputes, video_uri: str | None = None) -> str | None:
+    """Why ``item`` is on the dispute list (``disputes``: a
+    disputes.DisputeList), or None. Matches the content hash, the video and
+    consent URIs and the contributor DID the entry names, and ``video_uri``
+    (the one the verified consent names). Offline."""
+    if disputes is None:
+        return None
+    hit = disputes.match(
+        content_hash=item.sha256,
+        uris=(item.consent_uri, item.video_uri, video_uri),
+        dids=(_item_did(item), item.contributor),
+    )
+    return f"{hit[0]}: on the ConsentVid dispute list (by {hit[1]})" if hit else None
+
+
+def apply_dispute_list(items: list[Item], results: list[Result], disputes) -> None:
+    """In place: every result whose entry is listed (listed_reason) becomes
+    DISPUTED, whatever its status was."""
+    for item, res in zip(items, results, strict=True):
+        why = listed_reason(item, disputes, res.videoUri)
+        if why:
+            res.status, res.reason, res.verified, res._verified = DISPUTED, why, False, None
+
+
+def dispute_shared_bytes(items: list[Item], results: list[Result]) -> None:
+    """Revocation is per record, but consent is about the bytes. So, in
+    place: when one sha256 is listed under more than one account, or any
+    entry with it is withdrawn (revoked or expired, or modified or invalid
+    per a signed record), every other entry with that sha256 becomes
+    DISPUTED_BYTES (dropped). This is the conservative choice: a copy of
+    someone's video registered by another account (even with the owner's
+    own URL), or a second registration of the same file, can't keep it in
+    a dataset after the owner withdraws. It also drops the copier's entry,
+    and a genuine owner's entry while a copy exists. A malformed manifest
+    entry (INVALID or MODIFIED without a signed record behind it) says
+    nothing about the bytes and disputes nothing. Only entries of this
+    manifest are compared."""
+    groups: dict[str, list[tuple[Item, Result]]] = {}
+    for item, res in zip(items, results, strict=True):
+        if isinstance(item.sha256, str) and item.sha256:
+            groups.setdefault(item.sha256.lower(), []).append((item, res))
+    for sha, members in groups.items():
+        dids = set()
+        for item, _ in members:
+            with contextlib.suppress(ValueError):  # a bad URI is INVALID on its own
+                dids.add(parse_consent_uri(item.consent_uri).did)
+        withdrawn = [r for _, r in members if _withdraws_bytes(r)]
+        if len(dids) < 2 and not withdrawn:
+            continue
+        if withdrawn:
+            why = f"the same bytes (sha256 {sha[:12]}…) are {withdrawn[0].status} in entry {withdrawn[0].id}"
+        else:
+            why = f"the same bytes (sha256 {sha[:12]}…) are registered by {len(dids)} accounts"
+        for _, res in members:
+            if res.status in (VALID, UNKNOWN):
+                res.status, res.reason, res.verified, res._verified = DISPUTED_BYTES, why, False, None
+
+
+def _item_did(item: Item) -> str | None:
+    try:
+        return parse_consent_uri(item.consent_uri or "").did
+    except ValueError:
+        return None
+
+
+def _fair_map(fn, items: list[Item], workers: int) -> list:
+    """``[fn(item) for item in items]`` on ``workers`` threads, handing each
+    free worker a clip of the account with the fewest clips in flight (in
+    turn among equals). One account's slow clips then never occupy every
+    worker while other accounts' clips wait (R2V-01); a manifest with a
+    single account still uses every worker."""
+    groups: dict[object, collections.deque] = {}
+    for i, it in enumerate(items):
+        groups.setdefault(_item_did(it) or ("#", i), collections.deque()).append(i)
+    in_flight: collections.Counter = collections.Counter()
+    # levels[n]: accounts with clips left and n in flight, in turn order.
+    levels: list[dict] = [dict.fromkeys(groups)] + [{} for _ in range(workers)]
+    results: list = [None] * len(items)
+    running: dict = {}
+
+    def submit(pool) -> bool:
+        for level in levels:
+            if level:
+                key = next(iter(level))
+                del level[key]
+                i = groups[key].popleft()
+                in_flight[key] += 1
+                if groups[key]:
+                    levels[in_flight[key]][key] = None
+                running[pool.submit(fn, items[i])] = (i, key)
+                return True
+        return False
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while len(running) < workers and submit(pool):
+            pass
+        while running:
+            finished, _ = wait(running, return_when=FIRST_COMPLETED)
+            for f in finished:
+                i, key = running.pop(f)
+                results[i] = f.result()
+                if groups[key]:
+                    levels[in_flight[key]].pop(key, None)
+                    levels[in_flight[key] - 1][key] = None
+                in_flight[key] -= 1
+            while len(running) < workers and submit(pool):
+                pass
+    return results
+
+
+def check_all(items: list[Item], *, workers: int = 8, disputes=None, **kw) -> list[Result]:
+    """Check every item (see check; ``kw`` goes to it), with caches reset
+    first (reset_caches), then mark entries on the dispute list
+    (``disputes``, a disputes.DisputeList; None: no list) DISPUTED and drop
+    entries whose bytes are disputed (dispute_shared_bytes). An entry the
+    list names by what the manifest says is not read at all. A free worker
+    takes a clip of the account with the fewest clips in flight
+    (_fair_map), and each account's read-time allowance grows with its
+    number of clips (identity.reset_budgets). Results are in manifest
+    order."""
+    from consentvid import identity
+
+    reset_caches()
+    listed = [listed_reason(it, disputes) for it in items]
+    to_check = [it for it, why in zip(items, listed, strict=True) if not why]
+    identity.reset_budgets(collections.Counter(d for d in map(_item_did, to_check) if d))
+
     def safe(it: Item) -> Result:
         try:
             return check(it, **kw)
@@ -972,28 +1334,27 @@ def check_all(items: list[Item], *, workers: int = 8, **kw) -> list[Result]:
                 it.id, it.name, it.consent_uri, INVALID, f"internal error while checking: {type(e).__name__}: {e}"
             )
 
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        return list(pool.map(safe, items))
+    checked = iter(_fair_map(safe, to_check, max(1, workers)))
+    results = [
+        Result(it.id, it.name, it.consent_uri, DISPUTED, why, videoUri=it.video_uri) if why else next(checked)
+        for it, why in zip(items, listed, strict=True)
+    ]
+    apply_dispute_list(items, results, disputes)
+    dispute_shared_bytes(items, results)
+    return results
 
 
-def filter_manifest(manifest: dict, results: list[Result], now_iso: str, *, strict: bool = True) -> dict:
-    """A new manifest holding only clips that passed (an allowlist).
-
-    Built from scratch by the exporter from the verified records: every kept
-    VALID entry and every dataset-level field (creator, licence, rai:*) comes
-    from signed data, never from the input. Only the input's name and version
-    are carried over. ``strict`` (default) also drops clips whose status is
-    unknown: unverifiable consent is not consent. Under --lenient, unknown
-    entries are appended as they were (they passed the shape checks) and the
-    manifest says so."""
-    drop_statuses = DROP_STATUSES + ((UNKNOWN,) if strict else ())
+def _sorted_entries(manifest: dict, results: list[Result]) -> tuple[list, list[Clip], list[dict]]:
+    """(distribution, verified clips of VALID entries, FileObjects of UNKNOWN
+    entries that pass offline_problem), in manifest order. An @id that
+    occurs twice, or that any result drops, is in neither list."""
     distribution = manifest.get("distribution")
     distribution = distribution if isinstance(distribution, list) else []
     _, dup = _distribution_ids(distribution)
-    dropped_ids = {r.id for r in results if r.status in drop_statuses}
+    dropped_ids = {r.id for r in results if r.status not in (VALID, UNKNOWN)}
     by_id = {}
     for r in results:
-        if isinstance(r.id, str) and r.status not in drop_statuses:
+        if isinstance(r.id, str) and r.status in (VALID, UNKNOWN):
             by_id.setdefault(r.id, r)
     keep_ids = set(by_id) - dup - dropped_ids
     verified, unverified = [], []
@@ -1007,17 +1368,81 @@ def filter_manifest(manifest: dict, results: list[Result], now_iso: str, *, stri
         if r.status == VALID and r._verified is not None:
             verified.append(r._verified)
         elif r.status == UNKNOWN:
-            unverified.append(fo)
+            # check() already refused UNKNOWN for entries failing these
+            # checks; results may come from elsewhere, so check again.
+            def s(k, fo=fo):
+                return fo.get(k) if isinstance(fo.get(k), str) else None
+
+            if offline_problem(s("sha256"), s("contentUrl"), s("encodingFormat"), legacy="cr:atUri" in fo) is None:
+                unverified.append(fo)
+    return distribution, verified, unverified
+
+
+# The default dataset name before manifests named contributors by DID only:
+# "consentvid-<handle with dots as dashes>-<date>". Re-synced manifests drop
+# the handle (it would outlive a contributor's withdrawal).
+_HANDLE_NAME_RE = re.compile(r"^consentvid-.+-(\d{4}-\d{2}-\d{2})$")
+
+
+def _rebuilt(manifest: dict, clips: list[Clip]) -> dict:
     name = manifest.get("name") if isinstance(manifest.get("name"), str) else "ConsentVid dataset"
+    if m := _HANDLE_NAME_RE.match(name):
+        name = f"consentvid-{m.group(1)}"
     version = manifest.get("version") if isinstance(manifest.get("version"), str) else "1.0.0"
-    out, _ = build_manifest(verified, name=name, version=version)
+    out, _ = build_manifest(clips, name=name, version=version)
+    return out
+
+
+def filter_manifest(
+    manifest: dict, results: list[Result], now_iso: str, *, strict: bool = True, dispute_note: str | None = None
+) -> dict:
+    """A new manifest holding only clips that passed (an allowlist).
+
+    Built from scratch by the exporter from the verified records: every kept
+    VALID entry and every dataset-level field (creator, licence, rai:*) comes
+    from signed data, never from the input. Only the input's name and version
+    are carried over. ``strict`` (default) also drops clips whose status is
+    unknown: unverifiable consent is not consent. With ``strict=False``,
+    unknown entries that pass offline_problem are appended as they were and
+    the manifest says so; quarantine_manifest keeps them apart instead
+    (preferred). ``dispute_note``: what the manifest says about the dispute
+    list (disputes.DisputeList.note, or disputes.OFF_NOTE)."""
+    distribution, verified, unverified = _sorted_entries(manifest, results)
+    if strict:
+        unverified = []
+    out = _rebuilt(manifest, verified)
     out["distribution"] = out["distribution"] + unverified
     kept = len(out["distribution"])
     if unverified:
         out["rai:dataLimitations"] += (
             f" {len(unverified)} clip(s) kept unverified under --lenient: their consent could "
-            "not be checked, and nothing in this manifest vouches for them."
+            "not be checked (a withdrawal made while the contributor's server could not be reached "
+            "is not seen), and nothing in this manifest vouches for them."
         )
     note = f"Re-synced {now_iso}: {len(distribution) - kept} clip(s) dropped, {kept} remain."
+    if dispute_note:
+        note = f"{note} {dispute_note}"
     out["rai:dataReleaseMaintenancePlan"] = f"{out['rai:dataReleaseMaintenancePlan']} {note}"
+    return out
+
+
+def quarantine_manifest(manifest: dict, results: list[Result], now_iso: str) -> dict | None:
+    """A separate manifest of the clips that could not be checked (UNKNOWN)
+    and pass offline_problem, as they were in the input; None if there are
+    none. Nothing in it is verified: its consent may have been withdrawn
+    (an unreachable server hides that), and its receipt terms were never
+    compared with a signed record. Re-run resync on it later rather than
+    use it."""
+    _, _, unverified = _sorted_entries(manifest, results)
+    if not unverified:
+        return None
+    out = _rebuilt(manifest, [])
+    out["name"] = f"{out['name']} (unverified quarantine)"
+    out["distribution"] = unverified
+    out["rai:dataLimitations"] = (
+        f"QUARANTINE, NOT FOR USE: {len(unverified)} clip(s) whose consent could not be checked on "
+        f"{now_iso}. A withdrawal made while the contributor's server could not be reached is not "
+        "seen, and the receipts were not compared with signed records. Run `consentvid resync` on "
+        "this file and use only what it keeps."
+    )
     return out

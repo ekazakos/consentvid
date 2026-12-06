@@ -1,0 +1,4 @@
+# The pip-audit used in CI, installed with hash checking into its own venv
+# (pip-audit.txt is generated from this file; see the comment at its top).
+# Dependabot keeps it current.
+pip-audit

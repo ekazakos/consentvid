@@ -1,5 +1,6 @@
 """Identity resolution: SSRF guards (R1-18) and deleted DIDs (R1-19). Offline."""
 
+import itertools
 from types import SimpleNamespace
 
 import httpx
@@ -551,6 +552,9 @@ def test_slow_headers_make_resync_invalid(monkeypatch, dns):
     from atproto import Client
 
     dns["127.0.0.1"] = "127.0.0.1"
+    # The PDS client connects only to checked public addresses: let this
+    # one reach the local test server.
+    monkeypatch.setattr(identity, "_public_addresses", lambda host: ("127.0.0.1",))
 
     monkeypatch.setattr(identity, "DEADLINE", 1.0)
     monkeypatch.setattr(identity, "_TIMEOUT", 0.5)
@@ -647,7 +651,7 @@ def test_unsafe_redirects_are_refused(monkeypatch, dns, location):
 
 def test_too_many_redirects_are_refused(monkeypatch):
     hosts = [f"h{i}.alice.example.com" for i in range(5)]
-    routes = {f"https://{a}{WK}": (307, {"location": f"https://{b}{WK}"}, b"") for a, b in zip(hosts, hosts[1:], strict=False)}
+    routes = {f"https://{a}{WK}": (307, {"location": f"https://{b}{WK}"}, b"") for a, b in itertools.pairwise(hosts)}
     routes[f"https://alice.example.com{WK}"] = (307, {"location": f"https://{hosts[0]}{WK}"}, b"")
     routes[f"https://{hosts[-1]}{WK}"] = (200, {}, ALICE.encode())
     _https(monkeypatch, routes)

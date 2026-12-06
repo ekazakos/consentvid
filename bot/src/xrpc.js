@@ -3,23 +3,109 @@
 
 export const APPVIEW_PROXY = 'did:web:api.bsky.app#bsky_appview'
 
+// An error with a fixed message written in this code: safe for logs, D1 and
+// Cron Events (no addresses, DIDs or words from a server).
+export class BotError extends Error {
+  constructor(message) {
+    super(message)
+    this.name = 'BotError'
+  }
+}
+
+// The message is the method and the status code only: a server's own words
+// never reach logs, D1 or a thrown error. `error` keeps the error code of the
+// bot's own servers (ExpiredToken, RecordNotFound, ...) for the code to act
+// on; `foreign` (an author's PDS) drops even that.
 export class XrpcError extends Error {
-  constructor(nsid, status, error, message) {
-    super(`${nsid}: HTTP ${status} ${error || ''} ${message || ''}`.trim())
+  constructor(nsid, status, data, { foreign = false } = {}) {
+    super(`${nsid}: HTTP ${status}`)
+    this.name = 'XrpcError'
+    this.nsid = nsid
     this.status = status
-    this.error = error
+    this.error = foreign || typeof data?.error !== 'string' ? undefined : data.error
   }
 }
 
 export class RateLimited extends Error {
   constructor(nsid, resetAt) {
     super(`${nsid}: rate limited until ${new Date(resetAt).toISOString()}`)
+    this.name = 'RateLimited'
+    this.nsid = nsid
     this.resetAt = resetAt // epoch ms
   }
 }
 
-// redirect: 'manual' — Workers reject 'error'; a 3xx is then !res.ok and fails below.
-export async function xrpc(fetchFn, base, nsid, { params, body, post = false, token, proxy, now = Date.now() } = {}) {
+// A stalled server must not hold a run past the next cron tick.
+const FETCH_TIMEOUT_MS = 15_000
+// No answer the bot needs from its own servers comes near this; a bigger one
+// is refused unread.
+export const MAX_BODY_BYTES = 1 << 20
+// A DID document (plc.directory or an author's did:web host). Real ones are
+// 1-3 KB.
+export const DID_DOC_BYTES = 16 << 10
+const MIN_PAUSE_MS = 60_000
+const MAX_PAUSE_MS = 3_600_000
+
+// When a 429 says to come back: RateLimit-Reset (epoch seconds, what the reference
+// PDS sends; small values are read as seconds from now), else Retry-After
+// (seconds), else a minute. Always between a minute and an hour from now.
+export function rateLimitReset(headers, now) {
+  const reset = Number(headers.get('ratelimit-reset'))
+  const after = Number(headers.get('retry-after'))
+  let at = now + MIN_PAUSE_MS
+  if (Number.isFinite(reset) && reset > 0) at = reset < 1e9 ? now + reset * 1000 : reset * 1000
+  else if (Number.isFinite(after) && after > 0) at = now + after * 1000
+  return Math.min(Math.max(at, now + MIN_PAUSE_MS), now + MAX_PAUSE_MS)
+}
+
+// The body as text, refusing anything over `max` bytes (declared or streamed).
+export async function readBody(res, max = MAX_BODY_BYTES) {
+  if (Number(res.headers.get('content-length')) > max) {
+    res.body?.cancel().catch(() => {})
+    throw new TooLarge()
+  }
+  if (!res.body) return ''
+  const reader = res.body.getReader()
+  const dec = new TextDecoder()
+  let size = 0
+  let text = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > max) {
+      reader.cancel().catch(() => {})
+      throw new TooLarge()
+    }
+    text += dec.decode(value, { stream: true })
+  }
+  return text + dec.decode()
+}
+
+export class TooLarge extends BotError {
+  constructor() {
+    super('response too large')
+  }
+}
+
+const parseJson = (text) => {
+  try {
+    return text ? JSON.parse(text) : null
+  } catch {
+    return null
+  }
+}
+
+// redirect: 'manual' — Workers reject 'error' unless the fetch_redirect_error
+// compatibility flag is on; a 3xx is then !res.ok and fails below.
+// `foreign`: a 429 there is that server's business, not a reason to pause the
+// bot, so it fails like any other error. `maxBytes`: the response size cap.
+export async function xrpc(
+  fetchFn,
+  base,
+  nsid,
+  { params, body, post = false, token, proxy, now = Date.now(), foreign = false, maxBytes = MAX_BODY_BYTES } = {},
+) {
   const url = new URL(`/xrpc/${nsid}`, base)
   for (const [k, v] of Object.entries(params || {})) {
     if (v === undefined || v === null) continue
@@ -28,61 +114,108 @@ export async function xrpc(fetchFn, base, nsid, { params, body, post = false, to
   const headers = { accept: 'application/json' }
   if (token) headers.authorization = `Bearer ${token}`
   if (proxy) headers['atproto-proxy'] = proxy
-  const init = { method: body === undefined && !post ? 'GET' : 'POST', headers, redirect: 'manual' }
+  const init = {
+    method: body === undefined && !post ? 'GET' : 'POST',
+    headers,
+    redirect: 'manual',
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  }
   if (body !== undefined) {
     headers['content-type'] = 'application/json'
     init.body = JSON.stringify(body)
   }
   const res = await fetchFn(url.toString(), init)
-  if (res.status === 429) {
-    const reset = Number(res.headers.get('ratelimit-reset'))
-    throw new RateLimited(nsid, Number.isFinite(reset) && reset > 0 ? reset * 1000 : now + 60_000)
+  if (res.status === 429 && !foreign) {
+    res.body?.cancel().catch(() => {})
+    throw new RateLimited(nsid, rateLimitReset(res.headers, now))
   }
-  let data = null
-  const text = await res.text()
-  if (text) {
-    try {
-      data = JSON.parse(text)
-    } catch {
-      data = null
+  if (!res.ok) {
+    // Only the error code of the bot's own servers is read, from a small body.
+    let data = null
+    if (foreign) res.body?.cancel().catch(() => {})
+    else {
+      try {
+        data = parseJson(await readBody(res, 16 << 10))
+      } catch {
+        // too large: the status code is enough
+      }
     }
+    throw new XrpcError(nsid, res.status, data, { foreign })
   }
-  if (!res.ok) throw new XrpcError(nsid, res.status, data?.error, data?.message)
+  const data = parseJson(await readBody(res, maxBytes))
   return data
 }
 
-// The account's PDS from its DID document (plc.directory or did:web).
+// A public DNS name: at least two labels, a TLD that starts with a letter (so
+// no IP address in any notation), no trailing dot, at most 253 characters.
+const DNS_NAME = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/i
+
+// The account's PDS from its DID document (plc.directory or did:web), as the
+// atproto DID spec restricts it.
 export async function resolvePds(fetchFn, did) {
   let docUrl
-  if (did.startsWith('did:plc:')) docUrl = `https://plc.directory/${did}`
-  else if (did.startsWith('did:web:')) {
-    const host = did.slice('did:web:'.length)
-    if (!/^[a-z0-9.-]+$/i.test(host)) throw new Error(`unsupported did:web ${did}`)
-    docUrl = `https://${host}/.well-known/did.json`
-  } else throw new Error(`unsupported DID method: ${did}`)
-  const res = await fetchFn(docUrl, { headers: { accept: 'application/json' }, redirect: 'manual' })
-  if (!res.ok) throw new Error(`DID document for ${did}: HTTP ${res.status}`)
-  return pdsFromDidDoc(await res.json())
+  if (/^did:plc:[a-z2-7]{24}$/.test(did)) docUrl = `https://plc.directory/${did}`
+  else if (did.startsWith('did:web:') && DNS_NAME.test(did.slice('did:web:'.length))) {
+    docUrl = `https://${did.slice('did:web:'.length)}/.well-known/did.json`
+  } else throw new BotError('unsupported DID')
+  const res = await fetchFn(docUrl, {
+    headers: { accept: 'application/json' },
+    redirect: 'manual',
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  })
+  if (!res.ok) {
+    res.body?.cancel().catch(() => {})
+    throw new BotError(`DID document: HTTP ${res.status}`)
+  }
+  return pdsFromDidDoc(parseJson(await readBody(res, DID_DOC_BYTES)), did)
 }
 
-export function pdsFromDidDoc(doc) {
-  const svc = (doc?.service || []).find(
-    (s) => (s.id === '#atproto_pds' || s.id === `${doc.id}#atproto_pds`) && s.type === 'AtprotoPersonalDataServer',
+// `value` as a bare https origin on a public DNS name (port 443, no user info,
+// path, query or fragment), or null.
+export function httpsOrigin(value) {
+  if (typeof value !== 'string' || !URL.canParse(value)) return null
+  const u = new URL(value)
+  const bare = !u.username && !u.password && !u.port && !u.search && !u.hash && u.pathname === '/'
+  return u.protocol === 'https:' && bare && DNS_NAME.test(u.hostname) ? u.origin : null
+}
+
+// The DIDs the bot's own session may have.
+const SESSION_DID = /^did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9.-]{1,253})$/
+
+// The PDS origin named in `did`'s DID document: https, a DNS name, port 443,
+// no user info, path or query. Null when the document is not about `did`.
+export function pdsFromDidDoc(doc, did) {
+  if (!did || doc?.id !== did || !Array.isArray(doc.service)) return null
+  const svc = doc.service.find(
+    (s) => (s?.id === '#atproto_pds' || s?.id === `${did}#atproto_pds`) && s.type === 'AtprotoPersonalDataServer',
   )
-  const ep = svc?.serviceEndpoint
-  if (typeof ep !== 'string') return null
-  const u = new URL(ep)
-  if (u.protocol !== 'https:') return null
-  return u.origin
+  return httpsOrigin(svc?.serviceEndpoint)
 }
 
 const CREATE_SESSION_BACKOFF_MS = 10 * 60_000
 
+// The server says the token itself is no good (as opposed to being unreachable or failing).
+function isTokenRejected(e) {
+  return (
+    e instanceof XrpcError &&
+    (e.status === 401 || (e.status === 400 && ['ExpiredToken', 'InvalidToken'].includes(e.error)))
+  )
+}
+
+// What a sealed token is bound to (AES-GCM additional data): its column, the
+// account and the server it is sent to. Changing the DID or the PDS in D1
+// makes the tokens fail to open, so the bot logs in afresh instead of sending
+// them anywhere else.
+const label = (column, did, pds) => `${column}:${did}|${pds}`
+
 // Authenticated calls as the bot. Keeps the session in D1 so the bot logs in
 // rarely: access token -> refreshSession -> (at most every 10 min) createSession.
+// The tokens are sealed (AES-GCM, SESSION_KEY) before they reach D1.
 export class BotAgent {
-  constructor({ env, store, fetchFn, now }) {
+  constructor({ env, entryway, sealer, store, fetchFn, now }) {
     this.env = env
+    this.entryway = entryway
+    this.sealer = sealer
     this.store = store
     this.fetch = fetchFn
     this.now = now
@@ -95,31 +228,64 @@ export class BotAgent {
 
   async ensure() {
     if (this.session) return this.session
-    this.session = await this.store.getSession()
-    if (!this.session) this.session = await this.#create()
+    const row = await this.store.getSession()
+    this.session = row && (await this.#open(row))
+    if (!this.session) {
+      if (row) await this.#discard(row)
+      this.session = await this.#create()
+    }
     return this.session
+  }
+
+  // The session, or null when the row is not one this code sealed for this
+  // DID and PDS (or the PDS is not a bare https origin).
+  async #open(row) {
+    const pds = httpsOrigin(row.pds)
+    if (!pds || pds !== row.pds || typeof row.did !== 'string' || !SESSION_DID.test(row.did)) return null
+    const access = await this.sealer.open(row.access_jwt, label('access', row.did, pds))
+    const refresh = await this.sealer.open(row.refresh_jwt, label('refresh', row.did, pds))
+    return access && refresh ? { did: row.did, handle: row.handle, pds, access_jwt: access, refresh_jwt: refresh } : null
+  }
+
+  // A row that cannot be opened: plaintext from before the tokens were sealed,
+  // sealed with another key or label (older versions bound only the DID), or
+  // changed in D1. A plaintext refresh token is revoked first (best effort), so
+  // a copy of the old row is of no use. Sealed tokens are never sent anywhere.
+  async #discard(row) {
+    const pds = httpsOrigin(row.pds)
+    if (pds && typeof row.refresh_jwt === 'string' && !this.sealer.isSealed(row.refresh_jwt)) {
+      try {
+        await xrpc(this.fetch, pds, 'com.atproto.server.deleteSession', { post: true, token: row.refresh_jwt, now: this.now })
+      } catch {
+        // already expired or revoked
+      }
+    }
+    await this.store.clearSession()
   }
 
   async #create() {
     const last = Number((await this.store.getState('last_create_session')) || 0)
     if (this.now - last < CREATE_SESSION_BACKOFF_MS) {
-      throw new Error('createSession backoff: last attempt was under 10 minutes ago')
+      throw new BotError('createSession backoff: last attempt was under 10 minutes ago')
     }
     await this.store.setState('last_create_session', this.now)
-    if (!this.env.BOT_HANDLE || !this.env.BOT_APP_PASSWORD) {
-      throw new Error('BOT_HANDLE / BOT_APP_PASSWORD secrets are not set')
-    }
-    const entry = this.env.BOT_ENTRYWAY || 'https://bsky.social'
-    const r = await xrpc(this.fetch, entry, 'com.atproto.server.createSession', {
+    const r = await xrpc(this.fetch, this.entryway, 'com.atproto.server.createSession', {
       body: { identifier: this.env.BOT_HANDLE, password: this.env.BOT_APP_PASSWORD },
       now: this.now,
     })
-    return this.#save(r, pdsFromDidDoc(r.didDoc) || new URL(entry).origin)
+    return this.#save(r, pdsFromDidDoc(r?.didDoc, r?.did) || new URL(this.entryway).origin)
   }
 
   async #save(r, pds) {
-    const s = { did: r.did, handle: r.handle, pds, access_jwt: r.accessJwt, refresh_jwt: r.refreshJwt }
-    await this.store.putSession(s, new Date(this.now).toISOString())
+    const ok = typeof r?.did === 'string' && SESSION_DID.test(r.did) && typeof r.accessJwt === 'string' && typeof r.refreshJwt === 'string'
+    if (!ok || !httpsOrigin(pds)) throw new BotError('unusable session from the server')
+    const s = { did: r.did, handle: String(r.handle ?? ''), pds, access_jwt: r.accessJwt, refresh_jwt: r.refreshJwt }
+    const sealed = {
+      ...s,
+      access_jwt: await this.sealer.seal(s.access_jwt, label('access', s.did, pds)),
+      refresh_jwt: await this.sealer.seal(s.refresh_jwt, label('refresh', s.did, pds)),
+    }
+    await this.store.putSession(sealed, new Date(this.now).toISOString())
     return s
   }
 
@@ -130,9 +296,11 @@ export class BotAgent {
         token: this.session.refresh_jwt,
         now: this.now,
       })
-      this.session = await this.#save(r, pdsFromDidDoc(r.didDoc) || this.session.pds)
+      this.session = await this.#save(r, pdsFromDidDoc(r?.didDoc, r?.did) || this.session.pds)
     } catch (e) {
-      if (e instanceof RateLimited) throw e
+      // Log in again only when the refresh token was rejected. A network error or a 5xx
+      // keeps the session, so the next run retries the refresh instead of spending a login.
+      if (!isTokenRejected(e)) throw e
       await this.store.clearSession()
       this.session = await this.#create()
     }
@@ -151,10 +319,7 @@ export class BotAgent {
     try {
       return await xrpc(this.fetch, this.session.pds, nsid, opts())
     } catch (e) {
-      const expired =
-        e instanceof XrpcError &&
-        (e.status === 401 || (e.status === 400 && ['ExpiredToken', 'InvalidToken'].includes(e.error)))
-      if (!expired) throw e
+      if (!isTokenRejected(e)) throw e
       await this.#refresh()
       return xrpc(this.fetch, this.session.pds, nsid, opts())
     }

@@ -8,12 +8,20 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch or pull request replaces the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
+    name: Python ${{ matrix.python }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
-        python: ["3.11", "3.13"]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       # Pinned to full commit SHAs (tags are mutable); see .github/dependabot.yml.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -23,22 +31,39 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - run: pip install -e ".[dev]"
+      - name: Install uv (hash-pinned)
+        run: python -m pip install --require-hashes --no-deps -r .github/requirements/uv.txt
+      # The exact, hash-checked versions in uv.lock (no newest-of-everything).
+      - name: Install the locked environment
+        env:
+          UV_PYTHON: ${{ matrix.python }}
+          UV_PYTHON_DOWNLOADS: never
+        run: uv sync --locked --extra r2 --extra ipfs --extra c2pa
+      # pip-audit and all its dependencies come hash-pinned (with the same
+      # 7-day cooldown) from .github/requirements/pip-audit.txt, in their own
+      # venv. A known vulnerability in a locked dependency fails the build.
       - name: Audit dependencies for known vulnerabilities
-        run: pip install pip-audit && pip-audit --skip-editable
-        continue-on-error: true  # report, don't block; make blocking once the baseline is clean
-      - run: ruff check src tests
-      - run: pytest -m "not network"
+        run: |
+          python -m venv "$RUNNER_TEMP/pip-audit"
+          "$RUNNER_TEMP/pip-audit/bin/python" -m pip install --require-hashes --no-deps -r .github/requirements/pip-audit.txt
+          uv export --locked --no-emit-project --extra r2 --extra ipfs --extra c2pa --group dev --format requirements.txt -o "$RUNNER_TEMP/req.txt"
+          "$RUNNER_TEMP/pip-audit/bin/pip-audit" -r "$RUNNER_TEMP/req.txt" --require-hashes --disable-pip
+      - run: uv run --locked ruff check src tests
+      - run: uv run --locked pytest -m "not network"
 
   web-app:
+    name: Consent web app
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 26.14.0
+          cache: npm
+          cache-dependency-path: app/package-lock.json
       - name: Test and build the consent web app
         working-directory: app
         run: |
@@ -47,16 +72,41 @@ jobs:
           npm run build
 
   bot:
+    name: Hashtag bot
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 26.14.0
+          cache: npm
+          cache-dependency-path: bot/package-lock.json
       - name: Test the hashtag bot (Cloudflare Worker)
         working-directory: bot
         run: |
           npm ci --ignore-scripts
           npm test
+
+  # Coding agents, IDEs and git hooks run files like these automatically;
+  # malware that reaches a developer machine plants them. Every dotfile path
+  # must be on the allowlist below, and agent instruction files are refused
+  # under any capitalisation (macOS opens claude.md as CLAUDE.md).
+  agent-config-guard:
+    name: No agent or IDE config
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refuse committed agent, IDE and tool config
+        run: |
+          set -euo pipefail
+          allowed='^(\.github/workflows/[a-z-]+\.yml|\.github/dependabot\.yml|\.github/CODEOWNERS|\.github/check_dataset\.py|\.github/check_disputed\.py|\.github/check_lock_age\.mjs|\.github/requirements/[a-z-]+\.(in|txt)|\.gitignore|\.env\.example|(app|bot)/\.npmrc|bot/\.gitignore|web/\.well-known/security\.txt)$'
+          dotted=$(git ls-files | grep -E '(^|/)\.' | grep -v -E "$allowed" || true)
+          named=$(git ls-files | grep -i -E '(^|/)(agents?|claude|gemini|qwen|copilot-instructions)(\.local)?\.md$|(^|/)\.?(cursorrules|windsurfrules|clinerules|rules|goosehints|mcp\.json)$|(^|/)(makefile|justfile|lefthook\.ya?ml|mise\.toml|pip\.conf|uv\.toml|opencode\.json|\.pre-commit-config\.yaml)$' || true)
+          bad=$(printf '%s\n%s\n' "$dotted" "$named" | sed '/^$/d' | sort -u)
+          if [ -n "$bad" ]; then echo "::error::agent/IDE/tool config or an unlisted dotfile is committed:"; echo "$bad"; exit 1; fi

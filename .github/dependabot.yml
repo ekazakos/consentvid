@@ -1,17 +1,44 @@
 version: 2
+# cooldown: a new release is proposed only after it has been public for a week
+# (two for a new major version), so a compromised or broken release is usually
+# withdrawn before it reaches here. It does not delay security updates.
+# One pull request per dependency (no groups): a malicious change is easier
+# to see in a small diff.
 updates:
-  # Keeps the SHA-pinned actions in .github/workflows up to date.
+  # The SHA-pinned actions in .github/workflows.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-  # The consent web app's npm dependencies (app/package-lock.json).
+    cooldown:
+      default-days: 7
+  # The consent web app (app/package-lock.json).
   - package-ecosystem: npm
     directory: /app
     schedule:
       interval: weekly
-  # The hashtag bot's npm dependencies (bot/package-lock.json).
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+  # The hashtag bot (bot/package-lock.json).
   - package-ecosystem: npm
     directory: /bot
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+  # The Python package's locked environment (uv.lock).
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  # The hash-pinned uv that CI installs (.github/requirements/uv.txt).
+  - package-ecosystem: pip
+    directory: /.github/requirements
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

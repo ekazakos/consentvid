@@ -74,6 +74,10 @@ def test_client_metadata_is_served_with_the_site():
     assert "atproto" in meta["scope"].split()
     for nsid in (VIDEO_V2_NSID, CONSENT_V2_NSID):
         assert f"repo:{nsid}?action=create&action=delete" in meta["scope"].split()
+    # Version-1 records can be withdrawn from the page, never created (R2W-01).
+    for nsid in ("org.consentvid.video", "org.consentvid.consent"):
+        assert f"repo:{nsid}?action=delete" in meta["scope"].split()
+        assert not any(sc.startswith(f"repo:{nsid}?") and "create" in sc for sc in meta["scope"].split())
 
 
 def test_upload_vectors_are_pds_blobs(monkeypatch):

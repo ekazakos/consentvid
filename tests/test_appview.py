@@ -37,10 +37,17 @@ def _repo_status_active(monkeypatch):
     monkeypatch.setattr(cli, "_repo_statuses", lambda did, relay: [(True, None), (True, None)])
 
 
+def _hash_of(did, rkey):
+    """A content hash of its own for each (did, rkey): distinct videos."""
+    import hashlib
+
+    return "sha256-" + hashlib.sha256(f"{did}/{rkey}".encode()).hexdigest()
+
+
 def setup(tmp_path, **consent_kw):
     conn = av.connect(tmp_path / "a.db")
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(**consent_kw), cid="bafyc1"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(**consent_kw), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     return conn
 
 
@@ -79,7 +86,7 @@ def test_deleting_video_revokes_its_consents(tmp_path):
 
 def test_video_rewrite_unbinds_pinned_consent(tmp_path):
     conn = setup(tmp_path)
-    av.handle_event(conn, commit(ALICE, V, K1, "update", video_record(title="new"), cid="bafynew"))
+    av.handle_event(conn, commit(ALICE, V, K1, "update", video_record(title="new"), cid="bafyreicjfnkmy3ni4qhblb7u4eaoj6xfdzeto6jomyfvimexpqszhgb334"))
     assert av.query_consents(conn) == []
 
 
@@ -147,7 +154,7 @@ def test_replacing_terms_rewrites_the_sidecar(tmp_path):
     """R1-01: one consent per video, under the video's own record key."""
     conn = setup(tmp_path, purposes=["training", "evaluation"])
     narrower = consent_record(purposes=["evaluation"], createdAt="2026-06-01T00:00:00+00:00")
-    av.handle_event(conn, commit(ALICE, C, K1, "update", narrower, cid="bafyc2"))
+    av.handle_event(conn, commit(ALICE, C, K1, "update", narrower, cid="bafyreich4llqa5nui37qkts2v6d2zjsoixdidvnn45od4ttqnhgn5cfce4"))
     assert av.query_consents(conn, purposes=["training"]) == []
     assert [r["rkey"] for r in av.query_consents(conn)] == [K1]
 
@@ -178,7 +185,7 @@ def test_index_loop_survives_poison_events(tmp_path, monkeypatch):
 
     stream = [
         ev(ALICE, V, K1, video_record(), 1_000),
-        ev(ALICE, C, K1, consent_record(), 2_000, cid="bafyc1"),
+        ev(ALICE, C, K1, consent_record(), 2_000, cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"),
         ev(mallory, C, "x", consent_record(did=mallory, purposes=[{}]), 3_000),  # unhashable items
         ev(mallory, C, "y", consent_record(did=mallory, createdAt="9999-12-31T23:59:59-05:00"), 3_100),
         ev(mallory, C, "boom", consent_record(did=mallory), 3_200),  # handle_event raises (below)
@@ -246,7 +253,7 @@ def test_backfill_ignores_foreign_uris(tmp_path, monkeypatch):
     mallory = "did:plc:mallorymallorymallory1"
     conn = av.connect()  # CONSENTVID_HOME is a tmp dir (conftest)
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyalice"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyreifnss5m7h34wg2uqyj36vkfp5xmdt6ypuxi5vjpw5zyi6gvcnngty"))
     conn.commit()
     before = dict(conn.execute("SELECT cid, video_uri, revoked_at FROM consents WHERE did = ?", (ALICE,)).fetchone())
 
@@ -288,10 +295,10 @@ def test_misskeyed_consent_is_invalid_and_hides_nothing(tmp_path):
     """R1-01: a consent whose key isn't its video's is ignored (stored as an
     invalid row: it neither grants nor supersedes anything)."""
     conn = setup(tmp_path)
-    op, why = av.handle_event(conn, commit(ALICE, C, K2, "create", consent_record(purposes=["evaluation"]), cid="bafyc2"))
+    op, why = av.handle_event(conn, commit(ALICE, C, K2, "create", consent_record(purposes=["evaluation"]), cid="bafyreich4llqa5nui37qkts2v6d2zjsoixdidvnn45od4ttqnhgn5cfce4"))
     assert op == "invalid" and "sidecar" in why
     assert [r["rkey"] for r in av.query_consents(conn)] == [K1]
-    op, _ = av.handle_event(conn, commit(ALICE, C, K0, "create", consent_record(revocable=False), cid="bafyc0"))
+    op, _ = av.handle_event(conn, commit(ALICE, C, K0, "create", consent_record(revocable=False), cid="bafyreicfhejxaurmxnprryfekhdqfsgeh7bixhexpqfwbszzluolpmi2wq"))
     assert op == "invalid" and [r["rkey"] for r in av.query_consents(conn)] == [K1]
 
 
@@ -321,16 +328,16 @@ def test_appview_export_ignores_misskeyed_consents(tmp_path, monkeypatch):
 
     conn = av.connect()
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
-    av.handle_event(conn, commit(ALICE, C, K2, "create", consent_record(), cid="bafyc2"))  # wrong key
+    av.handle_event(conn, commit(ALICE, C, K2, "create", consent_record(), cid="bafyreich4llqa5nui37qkts2v6d2zjsoixdidvnn45od4ttqnhgn5cfce4"))  # wrong key
     conn.commit()
     monkeypatch.setattr(identity, "display_name", lambda did: did)
     out = tmp_path / "m.json"
     r = CliRunner().invoke(cli.main, ["appview", "export", str(out)])
     assert r.exit_code == 0, r.output
     assert json.loads(out.read_text())["distribution"] == []
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyc1"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     conn.commit()
-    r = CliRunner().invoke(cli.main, ["appview", "export", str(out)])
+    r = CliRunner().invoke(cli.main, ["appview", "export", str(out), "--force"])
     assert len(json.loads(out.read_text())["distribution"]) == 1
 
 
@@ -372,7 +379,7 @@ def test_locked_database_does_not_lose_a_revocation(tmp_path, monkeypatch):
     p = tmp_path / "a.db"
     conn = av.connect(p, timeout=0.05)
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyc1"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     conn.commit()
     delete = commit(ALICE, C, K1, "delete", t=5_000)
     _fake_ws(monkeypatch, [json.dumps(delete)])
@@ -406,7 +413,7 @@ def test_backfill_never_holds_the_write_lock_during_network_reads(monkeypatch):
     conn.commit()
     listing = {
         V: [SimpleNamespace(uri=f"at://{ALICE}/{V}/{K1}", cid=VIDEO_CID, value=video_record())],
-        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyc1", value=consent_record())],
+        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi", value=consent_record())],
     }
     fetches = []
 
@@ -464,13 +471,13 @@ def test_backfill_of_invalid_rewrite_leaves_nothing_usable(monkeypatch):
 
     conn = av.connect()
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(modelClasses=["commercial"]), cid="bafyc1"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(modelClasses=["commercial"]), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     conn.commit()
     assert len(av.query_consents(conn, model_classes=["commercial"])) == 1
     rewritten = consent_record(modelClasses=["commercial"], authorshipAttested=False)
     listing = {
         V: [SimpleNamespace(uri=f"at://{ALICE}/{V}/{K1}", cid=VIDEO_CID, value=video_record())],
-        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyc1b", value=rewritten)],
+        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyreid2g72bwaeosomj246hdtr42jplyj4bbedmruxdlanoxcgcq5dxli", value=rewritten)],
     }
     monkeypatch.setattr(identity, "resolve_did", lambda r: ALICE)
     monkeypatch.setattr(identity, "public_client", lambda did: None)
@@ -491,12 +498,12 @@ def test_backfill_of_invalid_video_rewrite_removes_it(monkeypatch):
 
     conn = av.connect()
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyc1"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     conn.commit()
     bad_video = video_record(storageRef={"kind": "url", "value": "https://127.1/x"})
     listing = {
-        V: [SimpleNamespace(uri=f"at://{ALICE}/{V}/{K1}", cid="bafyv2", value=bad_video)],
-        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyc1", value=consent_record())],
+        V: [SimpleNamespace(uri=f"at://{ALICE}/{V}/{K1}", cid="bafyreibhbodorpciwvsagqmt2xqt5hqct65y74i4g3iu2cpmxqwbmow7fe", value=bad_video)],
+        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi", value=consent_record())],
     }
     monkeypatch.setattr(identity, "resolve_did", lambda r: ALICE)
     monkeypatch.setattr(identity, "public_client", lambda did: None)
@@ -529,11 +536,11 @@ def test_backfill_does_not_undo_concurrent_revocation(monkeypatch):
 
     conn = av.connect()
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyc1"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     conn.commit()
     stale = {
         V: [SimpleNamespace(uri=f"at://{ALICE}/{V}/{K1}", cid=VIDEO_CID, value=video_record())],
-        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyc1", value=consent_record())],
+        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi", value=consent_record())],
     }
 
     def list_all(client, did, coll):
@@ -563,7 +570,7 @@ def test_backfill_does_not_sweep_consent_created_during_listing(monkeypatch):
     def list_all(client, did, coll):
         if coll == C:  # a new consent arrives through the firehose after our listing
             idx = av.connect()
-            av.handle_event(idx, commit(ALICE, C, K1, "create", consent_record(), cid="bafyc2", t=9_000_000))
+            av.handle_event(idx, commit(ALICE, C, K1, "create", consent_record(), cid="bafyreich4llqa5nui37qkts2v6d2zjsoixdidvnn45od4ttqnhgn5cfce4", t=9_000_000))
             idx.commit()
             idx.close()
         return stale.get(coll, [])
@@ -649,7 +656,7 @@ def test_oversized_frame_reports_a_gap_and_goes_live(tmp_path, monkeypatch):
     monkeypatch.setattr(av, "MAX_FRAME", 64 * 1024)
     conn = av.connect(tmp_path / "a.db")
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyc1"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     av.set_cursor(conn, 1_000_000)
     conn.commit()
     big = json.dumps(commit(ALICE, C, K2, "create", {"pad": "x" * (200 * 1024)}, t=2_000_000))
@@ -693,7 +700,7 @@ def test_backfill_does_not_resurrect_never_indexed_consent_deleted_during_listin
     av.connect().commit()  # the index has never seen the consent
     stale = {
         V: [SimpleNamespace(uri=f"at://{ALICE}/{V}/{K1}", cid=VIDEO_CID, value=video_record())],
-        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyc1", value=consent_record())],
+        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi", value=consent_record())],
     }
 
     def list_all(client, did, coll):
@@ -714,7 +721,7 @@ def test_recreated_consent_clears_its_tombstone(tmp_path):
     conn = setup(tmp_path)
     av.handle_event(conn, commit(ALICE, C, K1, "delete"))
     assert conn.execute("SELECT COUNT(*) FROM consent_tombstones").fetchone()[0] == 1
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyc9"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyreidrrfddpskgwmk6mvgdvvku6iyg5p44cqejb45mjly6zqoow6asya"))
     assert conn.execute("SELECT COUNT(*) FROM consent_tombstones").fetchone()[0] == 0
     assert len(av.query_consents(conn)) == 1
 
@@ -746,7 +753,8 @@ def test_revoked_rows_keep_no_record_contents(tmp_path):
 def test_migration_scrubs_old_revoked_rows(tmp_path):
     p = tmp_path / "a.db"
     conn = setup(tmp_path)  # same path
-    conn.execute("UPDATE consents SET revoked_at = '2026-01-01T00:00:00.000Z', revoke_reason = 'x'")
+    # Recent: an old revocation would be pruned whole (TOMBSTONE_RETENTION).
+    conn.execute("UPDATE consents SET revoked_at = ?, revoke_reason = 'x'", (av.now_iso(),))
     conn.commit()
     conn.close()
     conn = av.connect(p)
@@ -829,7 +837,7 @@ def test_v2_commits_are_ingested_and_seq_stored(tmp_path, monkeypatch):
     calls = []
     frames = [
         v2_commit(ALICE, V, K1, "create", video_record(), seq=41),
-        v2_commit(ALICE, C, K1, "create", consent_record(), cid="bafyc1", seq=42),
+        v2_commit(ALICE, C, K1, "create", consent_record(), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi", seq=42),
     ]
     monkeypatch.setattr(av.websockets, "connect", lambda url, **kw: calls.append((url, kw)) or _Socket(frames))
     conn = av.connect(tmp_path / "a.db")
@@ -1042,7 +1050,7 @@ def test_sync_event_hides_the_repo_without_revoking(tmp_path):
     assert av.stats(conn)["desynced_repos"] == 1
     # An #account event doesn't unhide it; nor do new commits.
     av.handle_event(conn, {"kind": "account", "did": ALICE, "account": {"active": True, "status": None}})
-    av.handle_event(conn, commit(ALICE, C, K1, "update", consent_record(), cid="bafyc2"))
+    av.handle_event(conn, commit(ALICE, C, K1, "update", consent_record(), cid="bafyreich4llqa5nui37qkts2v6d2zjsoixdidvnn45od4ttqnhgn5cfce4"))
     assert av.query_consents(conn) == []
     # Strangers' #sync events are ignored.
     assert av.handle_event(conn, {"kind": "sync", "did": BOB}) is None
@@ -1065,15 +1073,17 @@ def test_backfill_after_sync_unhides_and_revokes_only_missing_records(monkeypatc
     from types import SimpleNamespace
 
     conn = av.connect()
+    # Two different videos (V-01: a withdrawal hides every copy of its bytes).
+    videos = {k: video_record(contentHash=_hash_of(ALICE, k)) for k in (K1, K2)}
     for k in (K1, K2):
-        av.handle_event(conn, commit(ALICE, V, k, "create", video_record()))
-        av.handle_event(conn, commit(ALICE, C, k, "create", consent_record(rkey=k), cid="bafyc1"))
+        av.handle_event(conn, commit(ALICE, V, k, "create", videos[k]))
+        av.handle_event(conn, commit(ALICE, C, k, "create", consent_record(rkey=k), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     av.handle_event(conn, _sync())
     conn.commit()
     assert av.query_consents(conn) == []
     listing = {  # K2's consent is gone from the repo
-        V: [SimpleNamespace(uri=f"at://{ALICE}/{V}/{k}", cid=VIDEO_CID, value=video_record()) for k in (K1, K2)],
-        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyc1", value=consent_record())],
+        V: [SimpleNamespace(uri=f"at://{ALICE}/{V}/{k}", cid=VIDEO_CID, value=videos[k]) for k in (K1, K2)],
+        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi", value=consent_record())],
     }
     _backfill(monkeypatch, lambda client, did, coll: listing.get(coll, []))
     conn = av.connect()
@@ -1284,7 +1294,7 @@ def test_backfill_of_a_deactivated_repo_records_it_and_clears_the_gap(monkeypatc
 
     conn = av.connect()
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyc1"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     av.record_gap(conn, 1_000_000)
     conn.commit()
     listed = []
@@ -1312,7 +1322,7 @@ def test_backfill_of_a_tombstoned_did_purges_it(monkeypatch):
 
     conn = av.connect()
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyc1"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     conn.commit()
 
     def tombstoned(did):
@@ -1400,10 +1410,10 @@ def test_future_dated_consents_do_not_push_others_past_the_limit(tmp_path, monke
     clock = iter(f"2026-03-0{d}T00:00:0{i}.000Z" for d in (1, 2) for i in range(10))
     monkeypatch.setattr(av, "now_iso", lambda: next(clock))
     for k in (K0, K1, K2):  # bob first, "from the future"
-        av.handle_event(conn, commit(BOB, V, k, "create", video_record()))
+        av.handle_event(conn, commit(BOB, V, k, "create", video_record(contentHash=_hash_of(BOB, k))))
         av.handle_event(conn, commit(BOB, C, k, "create", consent_record(did=BOB, rkey=k, createdAt="9999-12-31T00:00:00.000Z")))
     for i, k in enumerate((K0, K1, K2)):  # then alice, normally dated
-        av.handle_event(conn, commit(ALICE, V, k, "create", video_record()))
+        av.handle_event(conn, commit(ALICE, V, k, "create", video_record(contentHash=_hash_of(ALICE, k))))
         av.handle_event(conn, commit(ALICE, C, k, "create", consent_record(rkey=k, createdAt=f"2026-03-02T00:00:0{i}.000Z")))
     rows = av.query_consents(conn, limit=3)
     assert [r["did"] for r in rows] == [ALICE] * 3
@@ -1437,7 +1447,7 @@ def test_consent_without_video_cid_is_stored_invalid_and_never_returned(tmp_path
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
     unpinned = consent_record()
     del unpinned["videoCid"]
-    op, detail = av.handle_event(conn, commit(ALICE, C, K1, "create", unpinned, cid="bafyc1"))
+    op, detail = av.handle_event(conn, commit(ALICE, C, K1, "create", unpinned, cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     assert op == "invalid" and "videoCid is required" in detail
     assert conn.execute("SELECT valid FROM consents").fetchone()[0] == 0
     assert av.query_consents(conn) == []
@@ -1456,7 +1466,7 @@ def _lagging_backfill(monkeypatch, relay_answer, listing=None):
 
     listing = listing or {
         V: [SimpleNamespace(uri=f"at://{ALICE}/{V}/{K1}", cid=VIDEO_CID, value=video_record())],
-        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyc1", value=consent_record())],
+        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi", value=consent_record())],
     }
     listed = []
 
@@ -1592,7 +1602,7 @@ def _stub_listing(monkeypatch, listing=None):
 
     listing = listing or {
         V: [SimpleNamespace(uri=f"at://{ALICE}/{V}/{K1}", cid=VIDEO_CID, value=video_record())],
-        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyc1", value=consent_record())],
+        C: [SimpleNamespace(uri=f"at://{ALICE}/{C}/{K1}", cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi", value=consent_record())],
     }
     monkeypatch.setattr(identity, "resolve_did", lambda r: r)
     monkeypatch.setattr(identity, "public_client", lambda did: None)
@@ -1606,7 +1616,7 @@ def test_sync_then_one_drain_tick_unhides_without_a_cli_call(monkeypatch):
 
     conn = av.connect()
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyc1"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     av.handle_event(conn, _sync())
     conn.commit()
     assert av.query_consents(conn) == []
@@ -1730,7 +1740,7 @@ def test_index_loop_drains_in_the_background_and_stops_cleanly(monkeypatch):
 
     conn = av.connect()
     av.handle_event(conn, commit(ALICE, V, K1, "create", video_record()))
-    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyc1"))
+    av.handle_event(conn, commit(ALICE, C, K1, "create", consent_record(), cid="bafyreiby7jsup2fx55t3tcziehn6bulvg5zfep7vsqroqriazw362ngfyi"))
     conn.commit()
     _stub_listing(monkeypatch)
     drained = []

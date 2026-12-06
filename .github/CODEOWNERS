@@ -1,0 +1,10 @@
+# Every change needs the maintainer's review (with branch protection that
+# requires code-owner review). Listed separately: files that run code on
+# install, in CI or in coding agents.
+*                    @ekazakos
+/.github/            @ekazakos
+/app/package*.json   @ekazakos
+/bot/package*.json   @ekazakos
+/**/.npmrc           @ekazakos
+/pyproject.toml      @ekazakos
+/uv.lock             @ekazakos

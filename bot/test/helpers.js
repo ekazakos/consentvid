@@ -1,37 +1,64 @@
 // Test doubles: a D1-compatible database on node:sqlite (so the real
 // migration and SQL run), and a routing fetch stub.
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
-export function makeD1() {
+// `meter`, when set, is called once per query and once per batch (as the Workers
+// platform is assumed to count them), so a test can hold a run to a budget.
+// `upTo`: apply only the migrations up to this prefix (e.g. '0002').
+export function makeD1({ upTo } = {}) {
   const db = new DatabaseSync(':memory:')
-  db.exec(readFileSync(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8'))
+  const dir = new URL('../migrations/', import.meta.url)
+  const files = readdirSync(dir).filter((f) => f.endsWith('.sql') && (!upTo || f.slice(0, 4) <= upTo)).sort()
+  for (const f of files) db.exec(readFileSync(new URL(f, dir), 'utf8'))
   const norm = (args) => args.map((a) => (typeof a === 'boolean' ? Number(a) : a))
-  return {
+  const d1 = {
     raw: db,
+    meter: null,
     prepare(sql) {
       const stmt = db.prepare(sql)
       let args = []
+      const runSync = () => {
+        const r = stmt.run(...args)
+        return { success: true, meta: { changes: Number(r.changes) } }
+      }
       const api = {
         bind(...a) {
           args = norm(a)
           return api
         },
         async first() {
+          d1.meter?.()
           const row = stmt.get(...args)
           return row ? { ...row } : null
         },
         async run() {
-          stmt.run(...args)
-          return { success: true }
+          d1.meter?.()
+          return runSync()
         },
         async all() {
+          d1.meter?.()
           return { results: stmt.all(...args).map((r) => ({ ...r })) }
         },
+        runSync,
       }
       return api
     },
+    // Like D1: all statements in one transaction, rolled back on error.
+    async batch(stmts) {
+      d1.meter?.()
+      db.exec('BEGIN')
+      try {
+        const out = stmts.map((s) => s.runSync())
+        db.exec('COMMIT')
+        return out
+      } catch (e) {
+        db.exec('ROLLBACK')
+        throw e
+      }
+    },
   }
+  return d1
 }
 
 export function json(status, body, headers = {}) {
@@ -57,7 +84,7 @@ export function makeFetch(routes) {
   return fn
 }
 
-export const BOT = 'did:plc:botbotbotbotbotbotbotbotb'
+export const BOT = 'did:plc:botbotbotbotbotbotbotbot'
 export const ALICE = 'did:plc:aliceaaaaaaaaaaaaaaaaaaa'
 export const BOB = 'did:plc:bobbbbbbbbbbbbbbbbbbbbbb'
 
@@ -91,9 +118,12 @@ export const didDoc = (did, pds = 'https://pds.example') => ({
 })
 
 // A world with the bot logged in and empty search/notifications/consents.
+// getPosts answers from every post the world knows (search hits, mentions and
+// state.getPosts); createRecord honours the record key, and getRecord finds it.
 export function world(over = {}) {
   const state = { search: [], notifications: [], consents: {}, profiles: {}, getPosts: [], created: [] }
   Object.assign(state, over)
+  const known = () => new Map([...state.getPosts, ...state.notifications, ...state.search].map((p) => [p.uri, p]))
   const routes = {
     'com.atproto.server.createSession': () =>
       json(200, { did: BOT, handle: 'consentvid.org', accessJwt: 'A1', refreshJwt: 'R1', didDoc: didDoc(BOT) }),
@@ -101,17 +131,28 @@ export function world(over = {}) {
       json(200, { did: BOT, handle: 'consentvid.org', accessJwt: 'A2', refreshJwt: 'R2', didDoc: didDoc(BOT) }),
     'app.bsky.feed.searchPosts': () => json(200, { posts: state.search }),
     'app.bsky.notification.listNotifications': () => json(200, { notifications: state.notifications }),
-    'app.bsky.feed.getPosts': () => json(200, { posts: state.getPosts }),
+    'app.bsky.feed.getPosts': (url) => {
+      const posts = known()
+      return json(200, { posts: url.searchParams.getAll('uris').map((u) => posts.get(u)).filter(Boolean) })
+    },
     'app.bsky.actor.getProfile': (url) => json(200, { did: url.searchParams.get('actor'), labels: state.profiles[url.searchParams.get('actor')] || [] }),
     'com.atproto.repo.listRecords': (url) => json(200, { records: state.consents[url.searchParams.get('repo')] || [] }),
     'com.atproto.repo.createRecord': (url, init) => {
-      const n = state.created.push(JSON.parse(init.body))
-      return json(200, { uri: `at://${BOT}/app.bsky.feed.post/r${n}`, cid: `bafyreply${n}` })
+      const body = JSON.parse(init.body)
+      const n = state.created.push(body)
+      const rkey = body.rkey ?? `r${n}`
+      return json(200, { uri: `at://${BOT}/app.bsky.feed.post/${rkey}`, cid: `bafyreply${n}` })
+    },
+    'com.atproto.repo.getRecord': (url) => {
+      const rec = state.created.find((c) => c.rkey && c.rkey === url.searchParams.get('rkey'))
+      return rec ? json(200, { uri: `at://${BOT}/app.bsky.feed.post/${rec.rkey}`, value: rec.record }) : json(400, { error: 'RecordNotFound', message: 'Could not locate record' })
     },
   }
   for (const d of [ALICE, BOB]) routes[`plc.directory/${d}`] = () => json(200, didDoc(d, 'https://pds.example'))
   return { state, routes }
 }
+
+export const TEST_SESSION_KEY = btoa(String.fromCharCode(...new Uint8Array(32).fill(7)))
 
 export const ENV = (db, extra = {}) => ({
   DB: db,
@@ -119,6 +160,7 @@ export const ENV = (db, extra = {}) => ({
   BOT_APP_PASSWORD: 'test-app-password',
   DRY_RUN: 'false',
   APP_URL: 'https://consentvid.org/app/',
+  SESSION_KEY: TEST_SESSION_KEY,
   ...extra,
 })
 

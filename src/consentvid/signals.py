@@ -23,9 +23,22 @@ contributor's own published AI-usage preferences.
 
 Both are read from the contributor's own PDS. The ``self`` records are
 fetched with :func:`consentvid.verify.fetch_verified` (signature + MST proof,
-including proof of absence). Overrides (any other record key; TIDs by convention) are found with listRecords (not
-provable: a listing can omit records) and each one found is then read with
-a proof. Any failure raises: callers fail closed (resync: UNKNOWN).
+including proof of absence). Overrides (any other record key; TIDs by
+convention) are found with listRecords (not provable: a listing can omit
+records; at most MAX_PAGES pages) and each one found is then read with a
+proof. More than MAX_OVERRIDES overrides naming ConsentVid collections is
+refused before any of them is read (fail closed: training denied). Any
+failure raises: callers fail closed (resync: UNKNOWN).
+
+The lookup runs once per account and run, under a per-account lock. Inside
+an identity.time_budget (resync), a clip waiting for another clip's lookup
+of the same account waits no longer than its own budget, and a lookup that
+ran out of budget is not retried by later clips of that account in the run
+(they fail at once): one slow PDS can't hold every worker (R2V-01).
+
+Each AccountSignals carries the oldest commit rev its proven reads came
+from (``rev``), so resync can compare it with the relay's rollback witness
+like every other read (R2V-07a).
 """
 
 from __future__ import annotations
@@ -34,14 +47,18 @@ import threading
 import time
 from dataclasses import dataclass
 
-from consentvid.records import CONSENT_NSIDS, VIDEO_NSIDS, is_record_key, to_dict
+from consentvid.records import CONSENT_NSIDS, VIDEO_NSIDS, is_record_key, is_tid, to_dict
 
 AI_PREF_NSID = "community.lexicon.preference.ai"
 PROFILE_NSID = "app.bsky.actor.profile"
 BOT_LABEL = "bot"
 _SELF_LABELS = "com.atproto.label.defs#selfLabels"
 _OUR_COLLECTIONS = frozenset(VIDEO_NSIDS + CONSENT_NSIDS)
-MAX_OVERRIDES = 50  # overrides read with a proof, per account
+# Overrides read with a proof, per account. Four ConsentVid collections can
+# be named, so an honest account has a handful at most.
+MAX_OVERRIDES = 16
+# listRecords pages of AI-preference records (PAGE_LIMIT records each).
+MAX_PAGES = 5
 SIGNALS_TTL = 600.0  # seconds a lookup is reused within a process
 
 
@@ -50,6 +67,7 @@ class AccountSignals:
     bot: bool = False
     training_denied: bool = False
     detail: str = ""  # where the decision came from
+    rev: str = ""  # oldest repo rev among the proven reads ('' = none)
 
     def conflicts(self, consent_view: dict) -> str | None:
         """Why ``consent_view`` (internal vocabulary) must not be honoured
@@ -124,15 +142,21 @@ def decide_training(global_record, overrides) -> tuple[bool, str]:
     return False, ""
 
 
+def _oldest_rev(reads) -> str:
+    revs = [r.rev for r in reads if getattr(r, "proven", False) and is_tid(getattr(r, "rev", None))]
+    return min(revs) if revs else ""
+
+
 def _lookup_impl(did: str) -> AccountSignals:
-    from consentvid.identity import list_all, public_client
+    from consentvid.identity import list_all, page_cap, public_client
     from consentvid.verify import fetch_verified
 
     profile = fetch_verified(f"at://{did}/{PROFILE_NSID}/self")
     bot = profile.present and is_bot_profile(profile.value)
     pref_self = fetch_verified(f"at://{did}/{AI_PREF_NSID}/self")
-    overrides = []
-    listed = list_all(public_client(did), did, AI_PREF_NSID)
+    reads = [profile, pref_self]
+    with page_cap(MAX_PAGES):
+        listed = list_all(public_client(did), did, AI_PREF_NSID)
     candidates = []
     for r in listed:
         rkey = str(getattr(r, "uri", "")).rsplit("/", 1)[-1]
@@ -142,37 +166,55 @@ def _lookup_impl(did: str) -> AccountSignals:
         scope = _scope(value)
         if scope and scope[0] == "collection" and scope[1] in _OUR_COLLECTIONS:
             candidates.append(rkey)
-    for rkey in candidates[:MAX_OVERRIDES]:
+    if len(candidates) > MAX_OVERRIDES:
+        # Can't read them all: fail closed, before reading any (R2V-01).
+        return AccountSignals(bot, True, f"more than {MAX_OVERRIDES} ConsentVid overrides", _oldest_rev(reads))
+    overrides = []
+    for rkey in candidates:
         rec = fetch_verified(f"at://{did}/{AI_PREF_NSID}/{rkey}")
+        reads.append(rec)
         if rec.present:
             overrides.append(rec.value)
-    if len(candidates) > MAX_OVERRIDES:
-        # Can't read them all: fail closed.
-        return AccountSignals(bot, True, f"more than {MAX_OVERRIDES} ConsentVid overrides")
     denied, detail = decide_training(pref_self.value if pref_self.present else None, overrides)
-    return AccountSignals(bot, denied, detail)
+    return AccountSignals(bot, denied, detail, _oldest_rev(reads))
 
 
 _lookup = _lookup_impl  # tests replace this (offline by default)
 _cache: dict[str, tuple[float, AccountSignals]] = {}
+_out_of_time: dict[str, str] = {}  # DID -> why its lookup ran out of budget (this run)
 _locks: dict[str, threading.Lock] = {}
 _guard = threading.Lock()
 
 
 def account_signals(did: str, *, fresh: bool = False) -> AccountSignals:
     """The account's signals, looked up at most once per DID per
-    SIGNALS_TTL (``fresh`` skips the cache). Raises on any failure."""
+    SIGNALS_TTL (``fresh`` skips the cache). Raises on any failure; a
+    lookup that ran out of its time budget is not tried again until
+    clear_cache (``fresh`` tries anyway)."""
+    from consentvid.identity import DeadlineExceeded, acquire_within_budget
+
     with _guard:
         lock = _locks.setdefault(did, threading.Lock())
-    with lock:
+    acquire_within_budget(lock, f"waiting for the account signals of {did}")
+    try:
         hit = _cache.get(did)
         if not fresh and hit is not None and time.monotonic() - hit[0] <= SIGNALS_TTL:
             return hit[1]
-        answer = _lookup(did)
+        if not fresh and did in _out_of_time:
+            raise DeadlineExceeded(_out_of_time[did])
+        try:
+            answer = _lookup(did)
+        except DeadlineExceeded as e:
+            _out_of_time[did] = str(e)
+            raise
+        _out_of_time.pop(did, None)
         _cache[did] = (time.monotonic(), answer)
         return answer
+    finally:
+        lock.release()
 
 
 def clear_cache() -> None:
     with _guard:
         _cache.clear()
+        _out_of_time.clear()

@@ -7,32 +7,31 @@ consentvid`` stays cheap.
 
 __version__ = "0.1.0"
 
-_API_NAMES = frozenset(
-    {
-        "AlreadyRegistered",
-        "BulkItem",
-        "BulkResult",
-        "Cancelled",
-        "CheckResult",
-        "ConfigError",
-        "Consent",
-        "ConsentEntry",
-        "ConsentVidError",
-        "Contribution",
-        "RateLimited",
-        "RepoUnavailable",
-        "Revocation",
-        "RevokePlan",
-        "Session",
-        "Terms",
-        "UsageError",
-        "Video",
-        "VideoEntry",
-        "check",
-    }
-)
+# A literal list, so that linters and type checkers can read it.
+__all__ = [
+    "AlreadyRegistered",
+    "BulkItem",
+    "BulkResult",
+    "Cancelled",
+    "CheckResult",
+    "ConfigError",
+    "Consent",
+    "ConsentEntry",
+    "ConsentVidError",
+    "Contribution",
+    "RateLimited",
+    "RepoUnavailable",
+    "Revocation",
+    "RevokePlan",
+    "Session",
+    "Terms",
+    "UsageError",
+    "Video",
+    "VideoEntry",
+    "check",
+]
 
-__all__ = sorted(_API_NAMES)
+_API_NAMES = frozenset(__all__)
 
 
 def __getattr__(name: str):

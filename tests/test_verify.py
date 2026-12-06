@@ -402,7 +402,7 @@ def test_commit_needs_a_tid_rev_and_a_prev_field(change):
         del commit["prev"]
     else:
         commit.update(change)
-    with pytest.raises(VerificationError, match="rev|prev"):
+    with pytest.raises(VerificationError, match=r"rev|prev"):
         vf._check_commit(commit, did="did:plc:x", signing_key=OTHER_KEY)
 
 
@@ -481,7 +481,7 @@ def test_mst_empty_non_root_leaf_is_rejected():
 def test_mst_child_keys_must_lie_between_their_parent_keys():
     (top,) = _keys_at(1, 1, start=200)
     zeros = _keys_at(0, 400)
-    below, above = [k for k in zeros if k < top][0], [k for k in zeros if k > top][0]
+    below, above = next(k for k in zeros if k < top), next(k for k in zeros if k > top)
     child = _leaf(below, above)  # 'above' does not belong left of 'top'
     get, root = _tree({"l": cid_of(child), "e": [{"p": 0, "k": top, "v": REC, "t": None}]}, child)
     with pytest.raises(VerificationError, match="outside its parent's range"):

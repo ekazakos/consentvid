@@ -4,15 +4,16 @@
   "version": "0.1.0",
   "type": "module",
   "description": "The ConsentVid consent web app (served at https://consentvid.org/app/)",
+  "engines": { "node": ">=22" },
   "scripts": {
     "build": "node build.mjs",
     "test": "node --test \"test/*.test.js\"",
     "vectors": "node scripts/vectors.mjs"
   },
   "dependencies": {
-    "@atproto/oauth-client-browser": "0.5.14",
-    "@ipld/dag-cbor": "10.0.2",
-    "multiformats": "14.0.5"
+    "@atproto/oauth-client-browser": "0.5.20",
+    "@ipld/dag-cbor": "11.0.0",
+    "multiformats": "14.0.8"
   },
   "devDependencies": {
     "esbuild": "0.28.2"
