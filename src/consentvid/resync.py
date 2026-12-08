@@ -119,9 +119,6 @@ from urllib.parse import urlsplit
 
 from consentvid.croissant import (
     CROISSANT_CONTEXT,
-    LEGACY_CONTEXTS,
-    LEGACY_ENCODING_FORMAT,
-    LEGACY_LICENSE_URL,
     LICENSE_URL,
     Clip,
     _file_object,
@@ -212,9 +209,6 @@ _FO_KEYS = frozenset(
         "cv:storageKind",
         "cv:contributor",
         "cv:consentReceipt",
-        "cr:atUri",
-        "cr:consentReceipt",
-        "cr:storageKind",  # legacy (pre-cv:) manifests
     }
 )
 _FO_STR_KEYS = (
@@ -228,8 +222,6 @@ _FO_STR_KEYS = (
     "cv:videoCid",
     "cv:storageKind",
     "cv:contributor",
-    "cr:atUri",
-    "cr:storageKind",
 )
 # Top-level keys the exporter writes (plus rai:*). Anything else, e.g.
 # 'sc:distribution', 'https://schema.org/distribution', '@graph' or
@@ -272,7 +264,6 @@ class Item:
     contributor: str | None = None  # manifest's cv:contributor
     storage_kind: str | None = None  # manifest's cv:storageKind
     encoding_format: str | None = None  # manifest's encodingFormat
-    legacy: bool = False  # entry written by the pre-cv: exporter (cr:atUri)
     problem: str | None = None  # malformed entry: always INVALID
 
 
@@ -362,7 +353,13 @@ def validate_manifest_shape(manifest) -> None:
     if not isinstance(manifest, dict):
         raise ConsentVidError("manifest must be a JSON object")
     ctx = manifest.get("@context")
-    if ctx != CROISSANT_CONTEXT and ctx not in LEGACY_CONTEXTS:
+    if any(isinstance(fo, dict) and ("cr:atUri" in fo or "cr:consentReceipt" in fo)
+           for fo in (manifest.get("distribution") if isinstance(manifest.get("distribution"), list) else [])):
+        raise ConsentVidError(
+            "manifest is in the format of the exporter before v0.1.0 (cr:atUri entries, a dataset-wide "
+            "CC BY licence), which is no longer accepted: export the dataset again with this version"
+        )
+    if ctx != CROISSANT_CONTEXT:
         raise ConsentVidError(
             "manifest @context is not the ConsentVid Croissant context: a modified context can "
             "re-map keys so loaders read different data than resync checks. Re-export it."
@@ -375,8 +372,7 @@ def validate_manifest_shape(manifest) -> None:
     for k in _TOP_STR_KEYS:
         if k in manifest and not isinstance(manifest[k], str):
             raise ConsentVidError(f"manifest {k} must be a string")
-    licenses = (LICENSE_URL, LEGACY_LICENSE_URL) if ctx in LEGACY_CONTEXTS else (LICENSE_URL,)
-    if manifest.get("license") not in licenses:
+    if manifest.get("license") != LICENSE_URL:
         raise ConsentVidError(
             f"manifest license must be {LICENSE_URL} (per-clip consent receipts govern use); "
             f"got {manifest.get('license')!r}. Refusing a manifest that claims a blanket licence."
@@ -402,18 +398,6 @@ def validate_manifest_shape(manifest) -> None:
         raise ConsentVidError("manifest recordSet must be empty (ConsentVid manifests define none)")
     if not isinstance(manifest.get("distribution"), list):
         raise ConsentVidError("manifest distribution must be a list")
-    # The @context decides which licence is acceptable, so it must also decide
-    # the entry format: a current manifest relabelled with the legacy context
-    # could otherwise claim the legacy dataset-wide CC-BY licence (R3-03).
-    _LEGACY_KEYS, _CURRENT_KEYS = ("cr:atUri", "cr:consentReceipt"), ("cv:atUri", "cv:consentReceipt")
-    for fo in manifest["distribution"]:
-        if not isinstance(fo, dict):
-            continue  # reported per entry (INVALID)
-        is_legacy = all(k in fo for k in _LEGACY_KEYS) and not any(k in fo for k in _CURRENT_KEYS)
-        if ctx in LEGACY_CONTEXTS and not is_legacy:
-            raise ConsentVidError("legacy @context with current-format entries; re-export the manifest")
-        if ctx == CROISSANT_CONTEXT and any(k in fo for k in _LEGACY_KEYS):
-            raise ConsentVidError("current @context with legacy-format (cr:atUri) entries; re-export the manifest")
 
 
 def _distribution_ids(distribution: list) -> tuple[set, set]:
@@ -440,14 +424,10 @@ def _entry_problem(fo, duplicate_ids: set) -> str | None:
     for key in fo:
         if key not in _FO_KEYS:
             return f"unexpected field {key!r}"
-    if "cv:consentReceipt" in fo and "cr:consentReceipt" in fo:
-        return "both cv:consentReceipt and cr:consentReceipt"
-    if "cv:atUri" in fo and "cr:atUri" in fo:
-        return "both cv:atUri and cr:atUri"
     for key in _FO_STR_KEYS:
         if key in fo and not isinstance(fo[key], str) and not (key == "cv:storageKind" and fo[key] is None):
             return f"{key} must be a string"
-    receipt = fo.get("cv:consentReceipt", fo.get("cr:consentReceipt"))
+    receipt = fo.get("cv:consentReceipt")
     if not isinstance(receipt, dict):
         return "no consent receipt object"
     if i not in _canonical_ids(fo, receipt):
@@ -462,14 +442,11 @@ def _canonical_ids(fo: dict, receipt: dict) -> set[str]:
     """The @id spellings the exporter would have written for this entry."""
     try:
         consent_at = parse_consent_uri(receipt.get("atUri"))
-        video_uri = fo.get("cv:atUri", fo.get("cr:atUri"))
+        video_uri = fo.get("cv:atUri")
         did, rkey = consent_at.did, parse_at_uri(video_uri, VIDEO_FOR_CONSENT[consent_at.collection]).rkey
     except (ValueError, TypeError):
         return set()
-    ids = {f"{did}/{rkey}"}
-    if "cr:atUri" in fo:  # pre-cv: exporter (3fc54ea..533c2a3)
-        ids.add(f"video-{rkey}")
-    return ids
+    return {f"{did}/{rkey}"}
 
 
 def parse_consent_uri(uri):
@@ -493,7 +470,7 @@ def items_from_manifest(manifest: dict) -> list[Item]:
 
         def s(k, d=d):
             return d.get(k) if isinstance(d.get(k), str) else None
-        r = d.get("cv:consentReceipt", d.get("cr:consentReceipt"))
+        r = d.get("cv:consentReceipt")
         r = r if isinstance(r, dict) else {}
         items.append(
             Item(
@@ -504,13 +481,12 @@ def items_from_manifest(manifest: dict) -> list[Item]:
                 expires_at=r.get("expiresAt") if isinstance(r.get("expiresAt"), str) else None,
                 sha256=s("sha256") or None,
                 receipt=dict(r),
-                video_uri=s("cv:atUri") or s("cr:atUri"),
+                video_uri=s("cv:atUri"),
                 video_cid=s("cv:videoCid"),
                 content_url=s("contentUrl"),
                 contributor=s("cv:contributor"),
-                storage_kind=s("cv:storageKind") or s("cr:storageKind"),
+                storage_kind=s("cv:storageKind"),
                 encoding_format=s("encodingFormat"),
-                legacy="cr:atUri" in d,
                 problem=problem,
             )
         )
@@ -612,8 +588,7 @@ _OFFLINE_FORMATS = VIDEO_MIME_TYPES | {"application/octet-stream"}
 
 
 def offline_problem(
-    sha256: str | None, content_url: str | None, encoding_format: str | None, *, legacy: bool = False,
-    c2pa: bool = False,
+    sha256: str | None, content_url: str | None, encoding_format: str | None, *, c2pa: bool = False,
 ) -> str | None:
     """Why an entry fails the checks that need no network, or None. They
     guard entries kept without verification (--lenient): such an entry was
@@ -623,8 +598,7 @@ def offline_problem(
         return "sha256 must be 64 lowercase hex characters"
     if c2pa:
         return None
-    formats = _OFFLINE_FORMATS | ({LEGACY_ENCODING_FORMAT} if legacy else set())
-    if encoding_format not in formats:
+    if encoding_format not in _OFFLINE_FORMATS:
         return f"encodingFormat {str(encoding_format)[:40]!r} is not a video type"
     why = https_url_error(content_url) or url_host_port_error(content_url)
     if why:
@@ -636,7 +610,7 @@ def offline_problem(
 
 def _item_offline_problem(item: Item) -> str | None:
     return offline_problem(
-        item.sha256, item.content_url, item.encoding_format, legacy=item.legacy, c2pa=item.c2pa_state is not None
+        item.sha256, item.content_url, item.encoding_format, c2pa=item.c2pa_state is not None
     )
 
 
@@ -1165,8 +1139,7 @@ def _check(
         return done(MODIFIED, "the signed video record has no public URL", True)
     # Loaders act on encodingFormat ('git+https' -> git clone, no hash check),
     # so it must be exactly what the exporter derives from the signed record.
-    formats = {rebuilt["encodingFormat"]} | ({LEGACY_ENCODING_FORMAT} if item.legacy else set())
-    if item.encoding_format not in formats:
+    if item.encoding_format != rebuilt["encodingFormat"]:
         return done(MODIFIED, "manifest's encodingFormat differs from the signed video record", True)
     if no_witness and rollback_check:
         # Everything checks out, but nothing shows this signed commit is
@@ -1460,7 +1433,7 @@ def _sorted_entries(manifest: dict, results: list[Result]) -> tuple[list, list[C
             def s(k, fo=fo):
                 return fo.get(k) if isinstance(fo.get(k), str) else None
 
-            if offline_problem(s("sha256"), s("contentUrl"), s("encodingFormat"), legacy="cr:atUri" in fo) is None:
+            if offline_problem(s("sha256"), s("contentUrl"), s("encodingFormat")) is None:
                 unverified.append(fo)
     return distribution, verified, unverified
 

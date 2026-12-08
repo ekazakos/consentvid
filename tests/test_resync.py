@@ -7,7 +7,7 @@ from click.testing import CliRunner
 
 from conftest import ALICE, BOB, HASH, K1, K2, VIDEO_CID, consent_record, video_record
 from consentvid import resync as rs
-from consentvid.croissant import CROISSANT_CONTEXT, LEGACY_CONTEXTS, Clip, _file_object, build_manifest
+from consentvid.croissant import CROISSANT_CONTEXT, Clip, _file_object, build_manifest
 from consentvid.errors import ConsentVidError, RepoUnavailable, VerificationError
 from consentvid.verify import VerifiedRecord
 
@@ -132,13 +132,12 @@ def test_legacy_manifest_without_cids_still_checked():
     assert "does not pin" in r.reason  # R1-17
 
 
-def test_filter_manifest_and_legacy_keys():
-    inert = {"sha256": "ab" * 32, "contentUrl": URL, "encodingFormat": "video/*"}
+def test_filter_manifest_strict_and_lenient():
+    inert = {"sha256": "ab" * 32, "contentUrl": URL, "encodingFormat": "video/mp4"}
     m = manifest(
-        {"@type": "cr:FileObject", "@id": "a", "cr:atUri": VURI, "cr:consentReceipt": {"atUri": CURI}, **inert},
-        {"@type": "cr:FileObject", "@id": "b", "cr:atUri": VURI, "cr:consentReceipt": {"atUri": CURI, "cid": "x"}},
+        {"@type": "cr:FileObject", "@id": "a", "cv:atUri": VURI, "cv:consentReceipt": {"atUri": CURI}, **inert},
+        {"@type": "cr:FileObject", "@id": "b", "cv:atUri": VURI, "cv:consentReceipt": {"atUri": CURI, "cid": "x"}},
     )
-    m["@context"] = copy.deepcopy(LEGACY_CONTEXTS[0])
     items = rs.items_from_manifest(m)
     assert [i.consent_uri for i in items] == [CURI, CURI]
     results = [rs.Result("a", "a", CURI, rs.UNKNOWN), rs.Result("b", "b", CURI, rs.MODIFIED)]
@@ -148,8 +147,11 @@ def test_filter_manifest_and_legacy_keys():
     assert [f["@id"] for f in rs.quarantine_manifest(m, results, "now")["distribution"]] == ["a"]
 
 
-def test_legacy_context_accepted():
-    assert len(rs.items_from_manifest(legacy_manifest())) == 1
+def test_pre_0_1_manifest_is_refused():
+    """The exporter before v0.1.0 wrote cr:atUri entries and a dataset-wide
+    CC BY licence; such manifests must be exported again."""
+    with pytest.raises(ConsentVidError, match=r"before v0\.1\.0"):
+        rs.items_from_manifest(legacy_manifest())
 
 
 # ------------------------------------------------- R1-01: every entry counts
@@ -229,15 +231,15 @@ def test_modified_context_rejected():
         {"cr:md5": "0" * 32},
         {"sameAs": "https://evil.example/u.mp4"},
         {"containedIn": {"@id": "x"}},
-        {"cr:consentReceipt": {"atUri": CURI}},  # both receipt keys
-        {"cr:atUri": VURI},  # both video keys
+        {"cr:consentReceipt": {"atUri": CURI}},  # pre-0.1 receipt key
+        {"cr:atUri": VURI},  # pre-0.1 video key
     ],
 )
 def test_unexpected_fileobject_fields_never_pass(extra):
     m = manifest({**file_object(), **extra})
     if set(extra) & {"cr:atUri", "cr:consentReceipt"}:
-        # R3-03: legacy keys in a current-context manifest refuse the whole manifest
-        with pytest.raises(ConsentVidError, match="legacy-format"):
+        # pre-0.1 keys refuse the whole manifest
+        with pytest.raises(ConsentVidError, match=r"before v0\.1\.0"):
             rs.items_from_manifest(m)
         return
     (it,) = rs.items_from_manifest(m)
@@ -284,10 +286,7 @@ def test_ipfs_url_matching_needs_a_real_cid():
 
 def test_write_rebuilds_entries_from_verified_records():
     fo = {**file_object(), "name": "a nicer title", "description": "use freely for anything"}
-    fo["cr:atUri"] = fo.pop("cv:atUri")
-    fo["cr:consentReceipt"] = fo.pop("cv:consentReceipt")
     m = manifest(fo)
-    m["@context"] = copy.deepcopy(LEGACY_CONTEXTS[0])
     items = rs.items_from_manifest(m)
     results = rs.check_all(items, fetch=fetcher())
     assert results[0].status == rs.VALID
@@ -351,15 +350,12 @@ def test_list_item_in_terms_is_invalid_not_unknown():
     assert r.status == rs.INVALID
 
 
-def test_legacy_receipt_without_new_fields_still_valid():
+def test_receipt_without_optional_fields_still_valid():
     fo = file_object()
-    receipt = fo.pop("cv:consentReceipt")
+    receipt = fo["cv:consentReceipt"]
     for k in ("peoplePresent", "adultAttested", "videoCid", "cid"):
         receipt.pop(k)
-    fo["cr:consentReceipt"] = receipt
-    fo["cr:atUri"] = fo.pop("cv:atUri")
     m = manifest(fo)
-    m["@context"] = copy.deepcopy(LEGACY_CONTEXTS[0])
     (it,) = rs.items_from_manifest(m)
     assert rs.check(it, fetch=fetcher()).status == rs.VALID
 
@@ -623,10 +619,17 @@ def test_encoding_format_follows_the_signed_mime_type():
     assert rs.check(it, fetch=fetcher(video=video)).status == rs.VALID
 
 
-def legacy_manifest():
-    """A manifest as the pre-cv: exporter (3fc54ea..533c2a3) wrote it."""
-    from consentvid.croissant import LEGACY_LICENSE_URL
+CC_BY = "https://creativecommons.org/licenses/by/4.0/"
+# The @context the exporter before v0.1.0 (3fc54ea..533c2a3) wrote.
+OLD_CONTEXT = {
+    **{k: v for k, v in CROISSANT_CONTEXT.items() if k != "cv"},
+    "equivalentProperty": {"@id": "sc:equivalentProperty", "@type": "@vocab"},
+    "samplingRate": "cr:samplingRate",
+}
 
+
+def legacy_manifest():
+    """A manifest as the exporter before v0.1.0 (3fc54ea..533c2a3) wrote it."""
     fo = file_object()
     receipt = fo.pop("cv:consentReceipt")
     for k in ("peoplePresent", "adultAttested", "videoCid", "cid", "authorshipAttested", "rightsBasis",
@@ -645,20 +648,22 @@ def legacy_manifest():
         "cr:consentReceipt": receipt,
     }
     m = manifest(legacy)
-    m["@context"] = copy.deepcopy(LEGACY_CONTEXTS[0])
-    m["license"] = LEGACY_LICENSE_URL
+    m["@context"] = copy.deepcopy(OLD_CONTEXT)
+    m["license"] = CC_BY
     m["creator"] = {"@type": "sc:Person", "name": "alice.test", "identifier": ALICE}
     return m
 
 
-def test_legacy_manifest_still_valid():
-    (it,) = rs.items_from_manifest(legacy_manifest())
-    assert it.legacy and it.problem is None
-    r = rs.check(it, fetch=fetcher())
-    assert r.status == rs.VALID, r
+def test_pre_0_1_manifest_is_refused_by_resync_cli(tmp_path):
+    from consentvid import cli
+
+    p = tmp_path / "m.json"
+    p.write_text(json.dumps(legacy_manifest()))
+    r = CliRunner().invoke(cli.main, ["resync", str(p), "--check"])
+    assert r.exit_code != 0 and "before v0.1.0" in r.output, r.output
 
 
-def test_current_entry_may_not_use_the_legacy_encoding_format():
+def test_entry_may_not_use_a_wildcard_encoding_format():
     fo = {**file_object(), "encodingFormat": "video/*"}
     (it,) = rs.items_from_manifest(manifest(fo))
     assert rs.check(it, fetch=fetcher()).status == rs.MODIFIED
@@ -705,41 +710,37 @@ def test_blanket_license_is_refused():
         rs.items_from_manifest(m)
 
 
-def test_legacy_license_only_with_legacy_context():
-    from consentvid.croissant import LEGACY_LICENSE_URL
-
+def test_cc_by_license_is_refused():
     m = manifest(file_object())
-    m["license"] = LEGACY_LICENSE_URL
+    m["license"] = CC_BY
     with pytest.raises(ConsentVidError, match="license"):
         rs.items_from_manifest(m)
 
 
-def test_legacy_context_requires_legacy_entries():
-    """R3-03: relabelling a current manifest with the legacy context must not
-    unlock the legacy dataset-wide CC-BY licence."""
-    from consentvid.croissant import LEGACY_LICENSE_URL
-
+def test_old_context_is_refused_even_with_current_entries():
+    """Relabelling a current manifest with the pre-0.1 context, with or without
+    its CC BY licence, is refused; so is mixing old and current entries."""
     m = manifest(file_object())
-    m["@context"] = copy.deepcopy(LEGACY_CONTEXTS[0])
-    m["license"] = LEGACY_LICENSE_URL
-    with pytest.raises(ConsentVidError, match="legacy @context with current-format entries"):
+    m["@context"] = copy.deepcopy(OLD_CONTEXT)
+    with pytest.raises(ConsentVidError, match="@context"):
         rs.items_from_manifest(m)
-    # mixing one legacy and one current entry is refused too
+    m["license"] = CC_BY
+    with pytest.raises(ConsentVidError, match="@context"):
+        rs.items_from_manifest(m)
     leg = legacy_manifest()
     leg["distribution"].append(file_object())
-    with pytest.raises(ConsentVidError, match="legacy @context"):
+    with pytest.raises(ConsentVidError, match=r"before v0\.1\.0"):
         rs.items_from_manifest(leg)
 
 
-def test_legacy_context_requires_legacy_entries_cli(tmp_path):
+def test_old_context_is_refused_by_resync_cli(tmp_path):
     from click.testing import CliRunner
 
     from consentvid.cli import main
-    from consentvid.croissant import LEGACY_LICENSE_URL
 
     m = manifest(file_object())
-    m["@context"] = copy.deepcopy(LEGACY_CONTEXTS[0])
-    m["license"] = LEGACY_LICENSE_URL
+    m["@context"] = copy.deepcopy(OLD_CONTEXT)
+    m["license"] = CC_BY
     p = tmp_path / "m.json"
     p.write_text(json.dumps(m))
     r = CliRunner().invoke(main, ["resync", str(p), "--check"])
@@ -757,9 +758,9 @@ def test_resync_without_write_says_dataset_text_is_unverified(tmp_path, monkeypa
     assert "dataset-level text (description, rai:*, creator) is not verified" in r.output
 
 
-def test_current_context_refuses_legacy_entries():
+def test_current_context_refuses_pre_0_1_entries():
     leg = legacy_manifest()["distribution"][0]
-    with pytest.raises(ConsentVidError, match="legacy-format"):
+    with pytest.raises(ConsentVidError, match=r"before v0\.1\.0"):
         rs.items_from_manifest(manifest(leg))
 
 

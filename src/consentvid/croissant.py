@@ -7,8 +7,9 @@ and CID of the exact signed consent record, its terms, and the CID of the video
 record it binds to. ``consentvid resync`` re-verifies all of that before use.
 
 ConsentVid-specific properties live in our own JSON-LD namespace (``cv:``);
-the ``cr:`` namespace belongs to MLCommons. Manifests written by older versions
-used ``cr:consentReceipt``/``cr:atUri``; readers accept both.
+the ``cr:`` namespace belongs to MLCommons. Manifests from the exporter before
+v0.1.0 (``cr:consentReceipt``/``cr:atUri``, a dataset-wide CC BY licence) are
+no longer accepted: re-export them.
 """
 
 from __future__ import annotations
@@ -22,10 +23,6 @@ from consentvid.storage import public_url
 
 CV_NS = "https://consentvid.org/ns#"
 LICENSE_URL = "https://consentvid.org/license.html"
-# What the pre-cv: exporter (3fc54ea..533c2a3) wrote; resync accepts these only
-# in manifests with the legacy context / legacy entries.
-LEGACY_LICENSE_URL = "https://creativecommons.org/licenses/by/4.0/"
-LEGACY_ENCODING_FORMAT = "video/*"
 
 CROISSANT_CONTEXT = {
     "@language": "en",
@@ -66,20 +63,6 @@ CROISSANT_CONTEXT = {
 }
 
 
-# Context written by ConsentVid before the cv: namespace existed (commit
-# 3fc54ea..533c2a3). resync accepts exactly these two contexts and nothing
-# else: any other context can re-map keys (e.g. alias another term to
-# schema.org/contentUrl) so that a Croissant loader and resync read different
-# data from the same JSON.
-LEGACY_CONTEXTS = (
-    {
-        **{k: v for k, v in CROISSANT_CONTEXT.items() if k != "cv"},
-        "equivalentProperty": {"@id": "sc:equivalentProperty", "@type": "@vocab"},
-        "samplingRate": "cr:samplingRate",
-    },
-)
-
-
 @dataclass
 class Clip:
     consent_uri: str
@@ -93,11 +76,11 @@ class Clip:
 
 
 def receipt_of(file_object: dict) -> dict:
-    return file_object.get("cv:consentReceipt") or file_object.get("cr:consentReceipt") or {}
+    return file_object.get("cv:consentReceipt") or {}
 
 
 def video_uri_of(file_object: dict) -> str | None:
-    return file_object.get("cv:atUri") or file_object.get("cr:atUri")
+    return file_object.get("cv:atUri")
 
 
 def _file_object(clip: Clip) -> dict | None:

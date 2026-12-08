@@ -456,8 +456,9 @@ Manifests are Croissant 1.0 + RAI with `isLiveDataset: true`. There is no
 blanket licence (see [consentvid.org/license.html](https://consentvid.org/license.html)):
 each `cr:FileObject` carries a `cv:consentReceipt` with the receipt's AT-URI,
 **CID**, terms and the pinned video CID. ConsentVid's own properties use the
-`cv:` namespace (`https://consentvid.org/ns#`). Readers also accept the old
-`cr:consentReceipt`.
+`cv:` namespace (`https://consentvid.org/ns#`). Manifests from the exporter
+before v0.1.0 (`cr:consentReceipt` entries and a dataset-wide CC BY licence)
+are refused: export the dataset again.
 
 ### Provenance inside the file (C2PA)
 
