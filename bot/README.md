@@ -116,6 +116,19 @@ You need Node 22.13 or later and the Cloudflare account that already holds R2.
    npm ci --ignore-scripts
    npx wrangler login
    ```
+   Better than `wrangler login`, which gives this machine access to your whole Cloudflare account: an API
+   token limited to the bot. In the Cloudflare dashboard, go to My Profile → API Tokens → Create Token →
+   Create Custom Token, and give it only these permissions:
+   - Account · Workers Scripts · Edit (deploy, cron trigger, secrets)
+   - Account · D1 · Edit (migrations)
+   - Account · Workers Tail · Read (`wrangler tail`)
+   - Account · Account Settings · Read, User · Memberships · Read, User · User Details · Read (wrangler
+     reads which account it is in)
+
+   Under Account Resources, include only your account. Keep the token in a password manager, never in a
+   file in this folder, and pass it only to the commands that need it, e.g.
+   `CLOUDFLARE_API_TOKEN=<token> npm run deploy`. Then remove the full-account login with
+   `npx wrangler logout`. If a command reports a missing permission, add exactly that one to the token.
 5. **Create the database** and put the printed `database_id` into `wrangler.toml`:
    ```sh
    npx wrangler d1 create consentvid-bot

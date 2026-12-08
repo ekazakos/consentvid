@@ -123,8 +123,10 @@ test('R2B-01: four CPU "pills" in one run cost a few ms of CPU, not 80; foreign 
   const old = `{"cursor":"c","records":[${Array.from({ length: 17000 }, (_, i) => `{"value":{"storage":{"$type":"x","post":{"uri":"u${i}"}}}}`).join(',')}]}`
   const oldPage = await cpuMs(async () => JSON.parse(old))()
   console.log(`R2B-01 CPU (min of 5 runs): ${JSON.stringify(results)}; honest run ${Math.min(...base).toFixed(1)} ms; one old 1 MiB page alone ${oldPage.toFixed(1)} ms`)
+  // The bound is relative to this machine's speed: the old attack cost 16 such pages per run
+  // (four pills of four pages); the whole four-pill run must now cost under 1.5 of them.
   for (const [shape, r] of Object.entries(results)) {
-    assert.ok(r.cpuMs < 10, `${shape}: ${r.cpuMs} ms of CPU for a run of four pills`)
+    assert.ok(r.cpuMs < 1.5 * oldPage, `${shape}: ${r.cpuMs} ms of CPU for a run of four pills; one old page ${oldPage.toFixed(1)} ms`)
     assert.ok(r.foreignKiB <= 4 * 2 * 64, `${shape}: ${r.foreignKiB} KiB`)
   }
 })
