@@ -121,7 +121,7 @@ def _httpx():
         import httpx
     except ImportError as e:
         raise ConfigError(
-            'httpx is required for this backend: in a checkout of the repository, pip install -e ".[ipfs]"'
+            'httpx is required for this backend: pip install "consentvid[ipfs]"'
         ) from e
     return httpx
 
@@ -266,7 +266,7 @@ def _r2():
     try:
         import boto3
     except ImportError as e:
-        raise ConfigError('boto3 is required for R2: in a checkout of the repository, pip install -e ".[r2]"') from e
+        raise ConfigError('boto3 is required for R2: pip install "consentvid[r2]"') from e
     return boto3.client(
         "s3",
         endpoint_url=require_https("CONSENTVID_R2_ENDPOINT", _env("CONSENTVID_R2_ENDPOINT")),

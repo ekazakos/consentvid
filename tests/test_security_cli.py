@@ -947,16 +947,26 @@ def test_manifest_does_not_claim_clips_were_stripped():
     assert "1 of 2 clip(s) are Bluesky post videos" in posts and "not stripped" in posts
 
 
-# ------------------------- SC-01: never point users at the PyPI name
+# ------------------------- SC-01: install hints name the published package
 
 
-def test_install_hints_use_the_checkout():
-    files = [*(ROOT / "src" / "consentvid").glob("*.py"), ROOT / "docs" / "python-api.md"]
+def test_install_hints_name_real_extras():
+    """consentvid is on PyPI (owned by the project), so hints point there; every
+    extra a hint names must exist, or pip installs the package without it."""
+    import re
+    import tomllib
+
+    extras = set(tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
+        "optional-dependencies"
+    ])
+    files = [*(ROOT / "src" / "consentvid").glob("*.py"), ROOT / "docs" / "python-api.md", ROOT / "README.md"]
+    seen = set()
     for f in files:
         text = f.read_text(encoding="utf-8")
-        assert 'pip install "consentvid[' not in text and "pip install consentvid" not in text.replace(
-            "don't `pip install consentvid`", ""
-        ), f
+        assert 'pip install -e ".[' not in text or f.name == "README.md", f
+        for group in re.findall(r"consentvid\[([a-z0-9,]+)\]", text):
+            seen.update(group.split(","))
+    assert seen and seen <= extras, seen - extras
 
 
 # ------------------------------- verify-side wiring: resync and appview CLI
