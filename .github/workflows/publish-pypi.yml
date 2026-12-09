@@ -51,7 +51,9 @@ jobs:
       - name: Build the sdist and the wheel
         env:
           UV_PYTHON_DOWNLOADS: never
-        run: uv build --out-dir dist
+        run: |
+          uv build --out-dir dist
+          rm -f dist/.gitignore  # written by uv; not part of the release
       # No dependencies are installed: this checks the files, not the program.
       - name: Check what was built
         run: |
