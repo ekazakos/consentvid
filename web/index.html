@@ -369,10 +369,7 @@ results = s.contribute_many(paths, terms=terms, title_for=<span class="kw">lambd
       <div class="term-pair">
         <div class="term">
           <p class="term-h" id="t-install2">Install</p>
-<pre tabindex="0" role="region" aria-labelledby="t-install2"><code><b>git</b> clone https://github.com/ekazakos/consentvid &amp;&amp; cd consentvid
-<b>uv</b> sync --locked --extra r2 --extra c2pa  <span class="c"># hash-checked versions from uv.lock; extras: r2, ipfs, peertube, c2pa</span>
-<b>source</b> .venv/bin/activate                 <span class="c"># (without uv: pip install -e ".[r2,c2pa]", unlocked)</span>
-<b>cp</b> .env.example ~/.consentvid/config.env &amp;&amp; chmod 600 ~/.consentvid/config.env  <span class="c"># fill in what you need</span>
+<pre tabindex="0" role="region" aria-labelledby="t-install2"><code><b>pip</b> install consentvid               <span class="c"># extras: pip install "consentvid[r2,c2pa]" (also ipfs, peertube)</span>
 <b>consentvid</b> doctor                     <span class="c"># checks login, tools, backends, lexicons</span></code></pre>
         </div>
         <div class="term">

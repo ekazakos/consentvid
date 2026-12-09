@@ -1739,7 +1739,7 @@ def doctor():
 
         line(True, "c2pa extra", "installed")
     except ImportError:
-        line(None, "c2pa extra", 'not installed (in a checkout of the repository: pip install -e ".[c2pa]")')
+        line(None, "c2pa extra", 'not installed (pip install "consentvid[c2pa]")')
     for nsid in lx.discover_lexicons():
         try:
             try:

@@ -1,9 +1,7 @@
 # ConsentVid Python API
 
-`pip install -e .` in a checkout of the repository (with extras:
-`pip install -e ".[r2,ipfs,c2pa]"`) gives you the `consentvid` CLI and this
-API. ConsentVid is not published on PyPI: don't `pip install consentvid`
-from there. They are one implementation: every CLI
+`pip install consentvid` (with extras: `pip install "consentvid[r2,ipfs,c2pa]"`)
+gives you the `consentvid` CLI and this API. They are one implementation: every CLI
 contributor command is a thin layer over `consentvid.api`, so the same rules
 apply whichever you use:
 

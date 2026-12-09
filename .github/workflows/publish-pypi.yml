@@ -1,0 +1,104 @@
+name: Publish to PyPI
+
+# A release is a tag v<version> on a commit of main, where <version> is
+# consentvid.__version__ in that commit. PyPI never lets a version be
+# uploaded twice, so a published release cannot be replaced.
+on:
+  push:
+    tags: ['v[0-9]*']
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+# One release at a time, and never cancel one that is running.
+concurrency:
+  group: pypi
+  cancel-in-progress: false
+
+jobs:
+  # Runs the build backend (setuptools) and holds no publishing rights. Its
+  # only output is the two files in dist/.
+  build:
+    name: Build the package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # Actions pinned to full commit SHAs (tags are mutable); Dependabot
+      # (.github/dependabot.yml) proposes updates.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # all of main: the tag must point into it
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Refuse a tag that is not on main or does not match the version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$TAG is not a commit of main"; exit 1; }
+          version=$(sed -n 's/^__version__ = "\([0-9][0-9a-z.]*\)"$/\1/p' src/consentvid/__init__.py)
+          [ -n "$version" ] && [ "$TAG" = "v$version" ] \
+            || { echo "::error::tag $TAG does not match __version__ = \"$version\""; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install uv (hash-pinned)
+        run: python -m pip install --require-hashes --no-deps -r .github/requirements/uv.txt
+      # setuptools is pinned by [tool.uv] build-constraint-dependencies.
+      - name: Build the sdist and the wheel
+        env:
+          UV_PYTHON_DOWNLOADS: never
+        run: uv build --out-dir dist
+      # No dependencies are installed: this checks the files, not the program.
+      - name: Check what was built
+        run: |
+          set -euo pipefail
+          [ "$(find dist -type f | sort | tr '\n' ' ')" = "dist/consentvid-$VERSION-py3-none-any.whl dist/consentvid-$VERSION.tar.gz " ] \
+            || { echo "::error::unexpected files in dist/"; ls -la dist; exit 1; }
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/python" -m pip install --no-deps --no-index "dist/consentvid-$VERSION-py3-none-any.whl"
+          cd "$RUNNER_TEMP"
+          got=$("$RUNNER_TEMP/smoke/bin/python" -c 'import consentvid, importlib.resources as r; assert (r.files("consentvid") / "schemas" / "org.consentvid.consentV2.json").is_file(); print(consentvid.__version__)')
+          [ "$got" = "$VERSION" ]
+          sha256sum "$GITHUB_WORKSPACE"/dist/* | sed "s|$GITHUB_WORKSPACE/||" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The only job that can publish. No token is stored anywhere: PyPI trusts
+  # this workflow in this repository and environment (trusted publishing,
+  # an OIDC token that lives for minutes). The pypi environment's reviewer
+  # is the gate before publication.
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read   # the hash-pinned uv requirement file
+      id-token: write  # the OIDC token PyPI exchanges for a one-off upload token
+    environment:
+      name: pypi
+      url: https://pypi.org/project/consentvid/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/requirements
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Install uv (hash-pinned)
+        run: python -m pip install --require-hashes --no-deps -r .github/requirements/uv.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist
+      - name: Upload to PyPI
+        run: uv publish --trusted-publishing always "$RUNNER_TEMP"/dist/consentvid-*

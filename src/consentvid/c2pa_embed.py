@@ -15,7 +15,7 @@ A stamp does not show current consent. Consent can be withdrawn, can expire
 or change after stamping, and C2PA readers don't check; the assertion says
 so, and that the record at consentUri must be re-checked before any use.
 
-C2PA and cryptography are optional; install with ``pip install -e ".[c2pa]"``.
+C2PA and cryptography are optional; install with ``pip install "consentvid[c2pa]"``.
 
 Signing requires an X.509 certificate. For the prototype we generate a
 self-signed ES256 signer cached under ~/.consentvid/c2pa/. Self-signed manifests
@@ -73,7 +73,7 @@ def _require_c2pa():
         import c2pa
     except ImportError as e:
         raise ConfigError(
-            'c2pa-python is required: in a checkout of the repository, pip install -e ".[c2pa]"'
+            'c2pa-python is required: pip install "consentvid[c2pa]"'
         ) from e
     v = _sdk_version(c2pa)
     if v is None or v < MIN_SDK_VERSION:
@@ -108,7 +108,7 @@ def ensure_signer_cert() -> tuple[Path, Path]:
         from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
     except ImportError as e:
         raise ConfigError(
-            'cryptography is required: in a checkout of the repository, pip install -e ".[c2pa]"'
+            'cryptography is required: pip install "consentvid[c2pa]"'
         ) from e
     import datetime
 

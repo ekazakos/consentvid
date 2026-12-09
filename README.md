@@ -24,11 +24,23 @@ revocable consent receipts** in their own ATproto repository. Researchers build
 
 ## Install
 
-Python 3.11 or newer, [uv](https://docs.astral.sh/uv/) (`brew install uv`),
-and `ffmpeg` for metadata stripping (`brew install ffmpeg`).
+Python 3.11 or newer, and `ffmpeg` for metadata stripping (`brew install ffmpeg`).
 
 ```bash
-# in a checkout (consentvid is not on PyPI); extras: r2, ipfs, peertube, c2pa
+pip install consentvid                # extras: pip install "consentvid[r2,c2pa]" (also ipfs, peertube)
+consentvid doctor                     # checks login, tools, backends, lexicons
+```
+
+Settings are optional (`consentvid login` caches a session, and read-only
+commands need no account). To set storage backends, save
+[.env.example](https://github.com/ekazakos/consentvid/blob/main/.env.example)
+as `~/.consentvid/config.env`, `chmod 600` it and fill in what you need.
+
+From a checkout, with the hash-checked dependency versions in `uv.lock`
+([uv](https://docs.astral.sh/uv/): `brew install uv`):
+
+```bash
+git clone https://github.com/ekazakos/consentvid && cd consentvid
 uv sync --locked --extra r2 --extra c2pa && source .venv/bin/activate  # the hash-checked versions in uv.lock
 #   or, without the lock (newest release of every dependency):
 #   python3 -m venv .venv && source .venv/bin/activate && pip install -e ".[r2,c2pa]"
@@ -308,7 +320,7 @@ results = s.contribute_many(paths, terms=terms, title_for=lambda item: titles[it
                             storage="r2", resume="run.jsonl")
 ```
 
-See [docs/python-api.md](docs/python-api.md) for the reference and a bulk
+See [docs/python-api.md](https://github.com/ekazakos/consentvid/blob/main/docs/python-api.md) for the reference and a bulk
 example.
 
 ## Researchers
@@ -521,7 +533,7 @@ is freed when the last record referencing it is deleted, deleted with the
 account, and unavailable while the account is deactivated or taken down
 ([blob lifecycle](https://atproto.com/guides/blob-lifecycle)): for
 consent that is a feature (withdraw, and the bytes go), for a long-lived
-research mirror it is not. [docs/lexicon-v2.md](docs/lexicon-v2.md),
+research mirror it is not. [docs/lexicon-v2.md](https://github.com/ekazakos/consentvid/blob/main/docs/lexicon-v2.md),
 "Shipped compatible additions", lists what readers check for `pds`. The `bsky` kind fits too:
 the bytes are a Bluesky post's video that the contributor already published,
 so their lifetime is the post's (deliberately: deleting the post withdraws
@@ -782,7 +794,7 @@ Two record versions ship in `src/consentvid/schemas/` (mirrored in
 `web/lexicons/`, and a test keeps the two identical):
 
 - `org.consentvid.videoV2` and `org.consentvid.consentV2`: what the CLI
-  writes (see [docs/lexicon-v2.md](docs/lexicon-v2.md) for what changed);
+  writes (see [docs/lexicon-v2.md](https://github.com/ekazakos/consentvid/blob/main/docs/lexicon-v2.md) for what changed);
 - `org.consentvid.video` and `org.consentvid.consent`: version 1, frozen.
   Every reader still accepts them.
 
@@ -891,7 +903,7 @@ For version 1:
 Things the evolution rules forbid changing in place (string limits in
 graphemes, a `strongRef` subject, an open union for storage, kebab-case
 values, ...) shipped as new NSIDs, version 2: see
-[docs/lexicon-v2.md](docs/lexicon-v2.md).
+[docs/lexicon-v2.md](https://github.com/ekazakos/consentvid/blob/main/docs/lexicon-v2.md).
 
 After changing a description, the lexicon authority must run
 `consentvid publish-lexicons` so the published schemas match. No PDS resolves
@@ -923,6 +935,12 @@ hash-pinned files in `.github/requirements/`, and fails on a known
 vulnerability in any locked dependency.
 `pip install -e ".[r2,ipfs,c2pa]" --group dev` (pip 25.1 or newer) also
 works, without the lock.
+
+Releases: set `__version__` in `src/consentvid/__init__.py`, merge, then push
+the tag `v<version>` on that commit of `main`.
+`.github/workflows/publish-pypi.yml` builds the package and uploads it to
+[PyPI](https://pypi.org/project/consentvid/) by trusted publishing (no stored
+token), once the reviewer of the `pypi` environment approves.
 
 Layout: `records` (URIs, datetimes, hashing) · `versions` (V1/V2 records
 and their common internal view) · `validate` (lexicon + domain rules) ·
