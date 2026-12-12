@@ -11,7 +11,7 @@
     "vectors": "node scripts/vectors.mjs"
   },
   "dependencies": {
-    "@atproto/oauth-client-browser": "0.5.20",
+    "@atproto/oauth-client-browser": "0.5.21",
     "@ipld/dag-cbor": "11.0.0",
     "multiformats": "14.0.8"
   },
