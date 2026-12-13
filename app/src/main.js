@@ -114,6 +114,7 @@ const state = {
   others: [], // V2 contributions not tied to a post (uploads, CLI): index.uploads
   files: [], // queued uploads: {id, file, title, status}
   selected: new Set(),
+  signed: 0, // videos signed by the last run, confirmed in the summary until the next choice
   trainingDenied: null,
   deepLink: null,
   postTitles: new Map(), // post at-uri -> the title to publish (shown and editable)
@@ -647,6 +648,18 @@ function setFile(f, status, busy = false) {
   row.querySelector(':scope > .btn').hidden = busy
 }
 
+function signedLine(count) {
+  return `Consent signed for ${count} video${count === 1 ? '' : 's'}: ${count === 1 ? 'it is' : 'they are'} listed above as “in consentvid”.`
+}
+
+// The title of a video already in the account with these exact bytes, or null.
+// (Withdrawing one such record deletes every record of the same bytes, so a
+// second one only ever duplicates the first.)
+function alreadyContributed(cid) {
+  const twin = state.index.videos.find((v) => v.contentHash === cid)
+  return twin ? cleanLine(videoTitle(twin)) || 'untitled' : null
+}
+
 function readyFiles() {
   return state.files.filter((f) => !f.bad && !f.done)
 }
@@ -687,8 +700,10 @@ function update() {
   if (files.some((f) => !cleanLine(f.title))) errors.push('Give every uploaded video a title.')
   const posts = state.posts.filter((p) => state.selected.has(p.uri))
   if (posts.some((p) => !cleanLine(postTitle(p)))) errors.push('Give every chosen post a title.')
-  if (!state.selected.size && !files.length) errors.unshift('Choose at least one video.')
+  // No video chosen is the form's resting state (also right after signing): the
+  // summary says so and the button stays off, but it is not listed as an error.
   const n = state.selected.size + files.length
+  if (n) state.signed = 0
   const summary = $('summary')
   if (n && terms.modalities.length && terms.purposes.length && terms.modelClasses.length && terms.peoplePresent) {
     // Name the videos: what is signed must be visible here, not only in the list above.
@@ -706,15 +721,17 @@ function update() {
       el('p', {}, `Videos: ${shown}${more}.`),
       ...summaryLines(terms, n, details, postLabels).map((line) => el('p', {}, line)),
     )
+  } else if (!n && state.signed) {
+    summary.textContent = `${signedLine(state.signed)} To add more, choose another video.`
   } else {
-    summary.textContent = 'Choose at least one video and your terms.'
+    summary.textContent = n ? 'Choose your terms.' : 'Choose at least one video and your terms.'
   }
   const list = $('errors')
   list.replaceChildren(...errors.map((e) => el('li', {}, e)))
   list.hidden = errors.length === 0
   // Never re-enabled while a run is in flight: a second click would sign twice.
-  $('sign').disabled = errors.length > 0 || state.signing
-  const step = errors.length === 0 ? 4 : n ? 3 : 2
+  $('sign').disabled = errors.length > 0 || !n || state.signing
+  const step = !n ? 2 : errors.length === 0 ? 4 : 3
   for (const li of document.querySelectorAll('.rail li')) {
     if (li.classList.contains(`r${step}`)) li.setAttribute('aria-current', 'step')
     else li.removeAttribute('aria-current')
@@ -755,6 +772,8 @@ async function contributeOne(post, title, terms, details) {
   const res = await xrpc('com.atproto.sync.getBlob', { params: { did: state.did, cid: post.blob.cid } })
   const bytes = await readCapped(res, MAX_BLOB_BYTES)
   if ((await rawCid(bytes)) !== post.blob.cid) throw new Error("your server returned bytes that don't match the post")
+  const twin = alreadyContributed(post.blob.cid)
+  if (twin) throw new Error(`this exact video is already in consentvid as “${twin}”; withdraw that one first to sign it again`)
   // The stripper's own analysis, as a dry run (R2W-03): the post passes
   // only if all it would remove is what Bluesky's transcodes carry.
   const problems = postedVideoProblems(bytes)
@@ -864,6 +883,12 @@ async function contributeFile(f, title, terms, details) {
   const measured = await probe(bytes, mime)
   if (original.width && !measured.width) throw new Error("the browser can no longer read the cleaned file's video dimensions; nothing was uploaded")
   const cid = await rawCid(bytes)
+  const twin = alreadyContributed(cid)
+  if (twin) {
+    throw new Error(
+      `this exact file is already in consentvid as “${twin}”, so nothing was uploaded. To change its terms, withdraw that one first`,
+    )
+  }
   setFile(f, `Uploading ${mb(bytes.length)} to your server…`, true)
   const blob = await uploadBlob(bytes, mime)
   if (blob.cid !== cid || blob.size !== bytes.length) throw new Error('your server stored different bytes than were sent')
@@ -1010,6 +1035,7 @@ async function withdrawClick(target, button, status, event) {
     msg = `Withdrawing failed — ${e.message}. Nothing was deleted.`
     kind = 'error'
   }
+  state.signed = 0
   notice(msg, kind)
   log(msg, kind === 'ok' ? 'ok' : 'bad')
   renderAll()
@@ -1087,12 +1113,14 @@ async function signSelected(event) {
   lockInputs(true)
   update()
   $('log').replaceChildren()
+  let signed = 0
   try {
     // Another tab or the CLI may have signed since the page loaded.
     await loadContributions()
     for (const { post, title } of posts) {
       try {
         await contributeOne(post, title, terms, details)
+        signed++
       } catch (e) {
         const name = postLabel(post).slice(0, 40)
         logFailure(`“${name}”: not signed — ${e.message}.`, e, post.uri, name)
@@ -1101,6 +1129,7 @@ async function signSelected(event) {
     for (const { f, title } of files) {
       try {
         await contributeFile(f, title, terms, details)
+        signed++
       } catch (e) {
         setFile(f, `Not uploaded: ${e.message}.`)
         const name = title || 'upload'
@@ -1117,7 +1146,12 @@ async function signSelected(event) {
     lockInputs(false)
   }
   state.files = state.files.filter((f) => !f.done)
+  state.signed = signed
   renderAll()
+  const failed = posts.length + files.length - signed
+  const notSigned = `${failed} video${failed === 1 ? ' was' : 's were'} not signed: the reasons are under “Review and sign”.`
+  if (failed) notice(signed ? `${signedLine(signed)} ${notSigned}` : notSigned, 'error')
+  else if (signed) notice(`${signedLine(signed)} You can withdraw at any time.`, 'ok')
 }
 
 // ----------------------------------------------------------------- main ----
