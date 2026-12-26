@@ -122,7 +122,7 @@ jobs:
           sum=$(sha256sum web/app/app.js | cut -d' ' -f1)
           echo "app_sha256=$sum" >> "$GITHUB_OUTPUT"
           echo "web/app/app.js sha256: \`$sum\`" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: web
           include-hidden-files: true  # web/.well-known/security.txt
